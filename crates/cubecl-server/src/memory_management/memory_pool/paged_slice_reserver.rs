@@ -144,6 +144,12 @@ impl PagedSliceReserver {
             .iter_mut()
             .filter(|page| room == PinnedRoom::Share || !page.view().is_guarded)
             .find_map(|page| {
+                // A reservation takes the first free slice that fits, and most of them find one
+                // on the page as it is. Merging the free neighbours costs a walk over every slice
+                // of the page, so it is only done when a fit has to be assembled from them.
+                if let Some(handle) = page.suballocate_bytes(size) {
+                    return Some(handle);
+                }
                 page.coalesce(failures);
                 page.suballocate_bytes(size)
             })?;
