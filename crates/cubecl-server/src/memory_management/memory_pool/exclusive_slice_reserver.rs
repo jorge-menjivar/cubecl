@@ -188,8 +188,12 @@ impl SliceReserver for ExclusiveSliceReserver {
         _failures: &mut ErrorGraph,
     ) -> Result<ManagedMemoryHandle, IoError> {
         let page = page_index(self.pages.len(), size)?;
+        // A zero-sized allocation still gets a page of its own, and no driver
+        // hands out zero bytes: CUDA answers `cuMemAlloc(0)` with
+        // CUDA_ERROR_INVALID_VALUE. One aligned unit is the least it asks.
         let alloc_bytes = (self.cur_avg_size as u64)
             .max(size)
+            .max(1)
             .next_multiple_of(self.alignment);
         let mut slice = Slice::new(
             SliceAllocator::new(storage).allocate_storage(PageMapping::Eager, alloc_bytes)?,
@@ -476,5 +480,23 @@ mod tests {
         let last = live.last().expect("the pool should hold pages");
         assert_eq!(last.descriptor().location().page, u16::MAX);
         assert_eq!(pool.report().page_count, u64::from(u16::MAX) + 1);
+    }
+
+    /// An empty tensor still needs a handle: the pool that serves zero-sized
+    /// allocations asks the device for at least one aligned unit, since no
+    /// driver hands out zero bytes.
+    #[test_log::test]
+    fn an_empty_allocation_asks_the_device_for_bytes() {
+        let mut storage = BytesStorage::default();
+        let mut pool = ExclusiveSliceReserver::new(ExclusiveLayout {
+            max_alloc_bytes: 0,
+            alignment_bytes: ALIGNMENT_BYTES,
+            dealloc_period_count: u64::MAX,
+            pool: 0,
+        });
+
+        let _empty = alloc(&mut pool, &mut storage, 0).expect("an empty allocation should fit");
+
+        assert_eq!(storage.bytes_allocated(), ALIGNMENT_BYTES);
     }
 }
