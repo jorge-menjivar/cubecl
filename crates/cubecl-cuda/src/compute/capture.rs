@@ -34,15 +34,21 @@ impl GraphDriver for Cuda {
     type Executable = Executable;
 
     fn begin(stream: &mut Stream) -> Result<(), ServerError> {
-        // SAFETY: `stream.sys` is a valid CUDA stream; capture records every
-        // launch issued on it until `cuStreamEndCapture`.
-        // Thread-local, not global: devices recording one collective step each
-        // hold a window open at once, and under global mode the first to close
-        // is refused instantiation while a peer's window still records.
+        // Relaxed, because this thread is the device's, and serves every
+        // other stream while this one records: in global or thread-local mode
+        // the driver refuses its event syncs for them (a read's
+        // `cuEventSynchronize` fails with CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED)
+        // for as long as the capture lasts. What must not reach a capturing
+        // stream — a read, a sync, a write — the capture window refuses itself.
+        // Unlike global mode, it also lets devices recording one collective
+        // step each hold their windows open at once.
+        //
+        // SAFETY: `stream.sys` is a valid CUDA stream; the capture records
+        // every launch issued on it until `cuStreamEndCapture`.
         let status = unsafe {
             cudarc::driver::sys::cuStreamBeginCapture_v2(
                 stream.sys,
-                cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+                cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED,
             )
         };
         checked("cuStreamBeginCapture", status)
