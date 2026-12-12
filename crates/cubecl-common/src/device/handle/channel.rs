@@ -1141,6 +1141,14 @@ mod custom_channel {
     /// client that fills a buffer wakes it at once, so this bounds only how
     /// late it notices a shutdown, never how late it runs work.
     const PARK_STEP_SERVER: Duration = Duration::from_micros(150);
+    /// Number of idle iterations without a full buffer after which the server takes the tasks
+    /// queued so far rather than waiting for the buffer to fill.
+    ///
+    /// A producer that is slower than the server never fills the buffer quickly: waiting for it
+    /// leaves the server idle while whatever is downstream of it starves, and the producer stalls
+    /// as soon as it is one buffer ahead. Taking the partial batch turns the exchange into a
+    /// stream under light load, while a producer that keeps up still hands over full buffers.
+    const PARTIAL_BATCH_SPIN_BUDGET: u32 = 2048;
 
     /// The client has the buffer to fill plus we add a factor of two to account for the double
     /// buffering approach.
@@ -1407,6 +1415,13 @@ mod custom_channel {
                 if queue_size >= CHANNEL_MAX_TASK {
                     self.fetch();
                     idle_count = 0;
+                    continue;
+                }
+
+                // Padding the buffer is how a flush completes it too, so the swap that follows
+                // sees a full buffer and waits for the writes still in flight like any other.
+                if queue_size > 0 && idle_count >= PARTIAL_BATCH_SPIN_BUDGET {
+                    self.state.pad_with_noops();
                     continue;
                 }
 
