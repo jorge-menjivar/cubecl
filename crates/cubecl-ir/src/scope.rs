@@ -150,14 +150,18 @@ impl ControlFlag {
         }
         let prev_flag = ctx
             .try_aux_ty::<GlobalState>()
-            .and_then(|state| state.last_control_flag.get(&self.0.block).copied());
+            .and_then(|state| state.last_control_flag(ctx, self.0.block));
         let mut inserter = match prev_flag {
             Some(op) => OpInserter::new_after_operation(op),
             None => OpInserter::new_at_block_start(self.0.block),
         };
         let (op, value) = init_bool_flag(ctx, &mut inserter, self.0.name);
         if let Some(state) = ctx.try_aux_ty_mut::<GlobalState>() {
-            state.last_control_flag.insert(self.0.block, op);
+            state
+                .control_flags
+                .entry(self.0.block)
+                .or_default()
+                .push(op);
         }
         self.0.value.set(Some(value));
         value
@@ -219,15 +223,34 @@ pub struct GlobalState {
     pub device_properties: Option<Arc<DeviceProperties>>,
     #[new(default)]
     pub before_call_args_pos: Vec<OpInsertionPoint>,
-    /// Last lazy control-flag declaration inserted at the front of each block, so cursors parked
-    /// at `AtBlockStart` advance past materialized flags before inserting subsequent ops.
+    /// The lazy control-flag declarations inserted at the front of each block, in order, so
+    /// cursors parked at `AtBlockStart` advance past materialized flags before inserting
+    /// subsequent ops. A pass may since have erased some of them, as `Mem2RegPass` erases an
+    /// unused flag: [`GlobalState::last_control_flag`] skips those.
     #[new(default)]
-    pub last_control_flag: HashMap<Ptr<BasicBlock>, Ptr<Operation>>,
+    pub control_flags: HashMap<Ptr<BasicBlock>, Vec<Ptr<Operation>>>,
 }
 
 unsafe impl Send for GlobalState {}
 
 impl GlobalState {
+    /// The last control-flag declaration of `block` that is still in it, if any.
+    pub fn last_control_flag(
+        &self,
+        ctx: &Context,
+        block: Ptr<BasicBlock>,
+    ) -> Option<Ptr<Operation>> {
+        self.control_flags
+            .get(&block)?
+            .iter()
+            .rev()
+            .copied()
+            .find(|op| {
+                op.try_deref(ctx)
+                    .is_ok_and(|op| op.get_parent_block() == Some(block))
+            })
+    }
+
     /// Register the element type for the given generic type.
     pub fn register_type<T: 'static>(&mut self, elem: ElemType) {
         self.typemap.insert(TypeId::of::<T>(), elem);
@@ -617,7 +640,7 @@ impl Scope {
         if let OpInsertionPoint::AtBlockStart(block) = inserter.get_insertion_point()
             && let Some(flag_op) = ctx
                 .try_aux_ty::<GlobalState>()
-                .and_then(|state| state.last_control_flag.get(&block).copied())
+                .and_then(|state| state.last_control_flag(ctx, block))
         {
             inserter.set_insertion_point_after_operation(flag_op);
         }
@@ -1283,6 +1306,34 @@ mod tests {
 
         pliron::operation::verify_operation(scope.state().entry_func.get_operation(), scope.ctx())
             .expect("inner lazy flag declaration should dominate store after predication");
+    }
+
+    /// A pass may erase a flag's declaration after it is made, as `Mem2RegPass` erases an unused
+    /// one: ops inserted from the block's start then land after the last flag still in it.
+    #[test]
+    fn ops_from_block_start_skip_only_flags_still_in_the_block() {
+        let settings =
+            KernelSettings::new(Dim3::new_1d(1), ExecutionMode::Checked, AddressType::U32);
+        let scope = Scope::root(settings);
+        let entry = scope.state().entry_func.get_entry_block(scope.ctx());
+        let first = scope.unrolled_loop_child().break_flag().unwrap();
+        let second = scope.unrolled_loop_child().break_flag().unwrap();
+        let declaration = |flag: Value| flag.defining_op().unwrap();
+        let ops = |scope: &Scope| {
+            let ctx = scope.ctx();
+            entry.deref(ctx).iter(ctx).collect::<Vec<_>>()
+        };
+        assert_eq!(ops(&scope), [declaration(first), declaration(second)]);
+
+        Operation::erase(declaration(second), scope.ctx_mut());
+        let after_first = scope.loop_child(OpInserter::new_at_block_start(entry));
+        let value = after_first.const_bool(true);
+        assert_eq!(ops(&scope), [declaration(first), declaration(value)]);
+
+        Operation::erase(declaration(first), scope.ctx_mut());
+        let at_start = scope.loop_child(OpInserter::new_at_block_start(entry));
+        let front = at_start.const_bool(false);
+        assert_eq!(ops(&scope), [declaration(front), declaration(value)]);
     }
 
     #[test]
