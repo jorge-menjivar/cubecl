@@ -784,10 +784,23 @@ const RANK: usize = 64;
 
 /// `output = input + value` over [`TINY_INPUT_ELEMENTS`], seen as tensors of rank [`RANK`]: the
 /// launch's info is about a KiB, so a page of info memory holds few of them.
-fn launch_add_scalar_ranked(client: &Client, input: &Handle, output: &Handle, value: f32) {
+///
+/// `key` is the stride of the first dimension, whose extent is 1: no index ever multiplies it,
+/// so it changes nothing the kernel computes, but it lands in the shapes and strides every
+/// backend uploads to the info memory. A scalar alone does not: a backend that passes scalars
+/// by value (CUDA) uploads only the shapes and strides, so launches differing only in `value`
+/// share one info there.
+fn launch_add_scalar_ranked(
+    client: &Client,
+    input: &Handle,
+    output: &Handle,
+    value: f32,
+    key: usize,
+) {
     let mut shape = vec![1; RANK];
     shape[RANK - 1] = TINY_INPUT_ELEMENTS;
     let mut strides = vec![TINY_INPUT_ELEMENTS; RANK];
+    strides[0] = key;
     strides[RANK - 1] = 1;
     let arg = |handle: &Handle| unsafe {
         TensorArg::from_raw_parts(handle.clone(), strides.clone().into(), shape.clone().into())
@@ -806,9 +819,10 @@ fn launch_add_scalar_ranked(client: &Client, input: &Handle, output: &Handle, va
 /// no room for them in a window that allocates nothing, and is refused; the capture retries it
 /// once, with room made for every info it missed, and the retry seals.
 ///
-/// The work launches `100 × min(run, 3)` fresh scalars on tensors of rank [`RANK`], whose infos
-/// take a 2 KiB slot each, 128 to a page: its plan settles after two runs, the second of which
-/// leaves room for 200 misses, and the first recording misses 300.
+/// The work launches `100 × min(run, 3)` fresh infos on tensors of rank [`RANK`], each with a
+/// scalar and a stride no other launch has. Their infos take a 2 KiB slot each, 128 to a page
+/// (1 KiB, 256 to a page, on CUDA, where scalars are passed by value): its plan settles after
+/// two runs, the second of which leaves room for 200 misses, and the first recording misses 300.
 pub fn a_recording_missing_past_its_headroom_seals_on_a_retry<R: Runtime>() {
     const MISSES_PER_RUN: usize = 100;
     let client = R::client(&Default::default());
@@ -823,7 +837,8 @@ pub fn a_recording_missing_past_its_headroom_seals_on_a_retry<R: Runtime>() {
                 // Values no other run launched with, exact in f32.
                 let value = |launch: usize| (runs * 100_000 + launch) as f32;
                 for launch in 0..launches {
-                    launch_add_scalar_ranked(&client, &input, &output, value(launch));
+                    let key = runs * 100_000 + launch;
+                    launch_add_scalar_ranked(&client, &input, &output, value(launch), key);
                 }
                 value(launches - 1)
             })
