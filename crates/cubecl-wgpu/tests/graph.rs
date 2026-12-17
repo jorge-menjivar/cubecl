@@ -174,10 +174,12 @@ fn wgpu_graph_input_rewrite() {
     assert_eq!(f32::from_bytes(&out), &[11.0, 21.0, 31.0, 41.0]);
 }
 
-/// wgpu's graphs share no room, so their work needs no plan: one planning run
-/// settles it, and the work runs once more, recorded.
+/// A work that allocates alike on every run settles in two planning runs, the
+/// second one placed by the first as the recording will be, and runs once more,
+/// recorded: wgpu's graphs share the room their temporaries use, as on every
+/// backend with graph support, so their work is planned.
 #[test]
-fn wgpu_graph_one_planning_run_settles() {
+fn wgpu_graph_two_planning_runs_settle() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let client = <WgpuRuntime>::client(&Default::default());
     let n = 4usize;
@@ -197,7 +199,7 @@ fn wgpu_graph_one_planning_run_settles() {
             );
         })
         .expect("capture");
-    assert_eq!(runs, 2, "one planning run, then the recorded one");
+    assert_eq!(runs, 3, "two planning runs, then the recorded one");
 }
 
 /// The lifecycle risk: a captured graph references pool slices the memory
@@ -210,9 +212,10 @@ fn wgpu_graph_one_planning_run_settles() {
 ///
 /// The graph's own output stays correct (its first kernel rewrites `tmp`
 /// before the second reads it — write-before-read), and because `end_capture`
-/// guards every page the recording touched, a later allocation can no longer
-/// reuse `tmp`'s slice, so replay does **not** clobber the sentinels. This is
-/// the acceptance test for that guard.
+/// guards every page the recording touched, and a guarded page's free room is
+/// carved only by another capture's temporaries, a later allocation can no
+/// longer reuse `tmp`'s slice, so replay does **not** clobber the sentinels.
+/// This is the acceptance test for that guard.
 #[test]
 fn wgpu_graph_intermediate_recycling() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -249,16 +252,18 @@ fn wgpu_graph_intermediate_recycling() {
         run(&client, &tmp);
     }
 
-    // Capture the two-kernel computation; `tmp` reuses the warm slice.
+    // Capture the two-kernel computation; `tmp` reuses the warm slice, and is
+    // dropped before the window closes, as in the planning run: a temporary.
     client.graph_end_run().expect("graph_end_run");
     client.start_capture().expect("start_capture");
-    let tmp = client.empty(bytes);
-    run(&client, &tmp);
+    {
+        let tmp = client.empty(bytes);
+        run(&client, &tmp);
+    }
     let graph = client.stop_capture().expect("stop_capture");
 
-    // Drop `tmp` — the graph still references its slice, but the pool now
-    // thinks the slice is free — then reallocate over it with sentinel buffers.
-    drop(tmp);
+    // `tmp` is dropped — the graph still references its slice, but the pool
+    // thinks the slice is free — so reallocate over it with sentinel buffers.
     let sentinels: Vec<Handle> = (0..8)
         .map(|_| client.create_from_slice(f32::as_bytes(&[999.0; 4])))
         .collect();
@@ -644,11 +649,12 @@ fn wgpu_graph_destroy_leaves_an_enqueued_replay_intact() {
 
     client.graph_end_run().expect("graph_end_run");
     client.start_capture().expect("start_capture");
-    let tmp = client.empty(bytes);
-    run(&client, &tmp);
+    {
+        let tmp = client.empty(bytes);
+        run(&client, &tmp);
+    }
+    // Only the graph pins `tmp`'s slice now.
     let graph = client.stop_capture().expect("stop_capture");
-    // Only the graph pins this slice now.
-    drop(tmp);
 
     // Encode the replay, then destroy without reading: the submit that makes
     // the replay real has to come from `graph_destroy`.
@@ -1084,4 +1090,102 @@ fn wgpu_cycle_of_distinct_shapes_grows_the_info_cache_not_the_tensor_pools() {
     graph_sharing::a_cycle_of_distinct_shapes_grows_the_info_cache_not_the_tensor_pools::<
         WgpuRuntime,
     >();
+}
+
+/// See [`graph_sharing::a_small_buffer_allocated_between_replays_survives_them`].
+#[test]
+fn wgpu_graph_a_small_buffer_allocated_between_replays_survives_them() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_small_buffer_allocated_between_replays_survives_them::<WgpuRuntime>();
+}
+
+/// See [`graph_sharing::a_large_buffer_allocated_between_replays_survives_them`].
+#[test]
+fn wgpu_graph_a_large_buffer_allocated_between_replays_survives_them() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_large_buffer_allocated_between_replays_survives_them::<WgpuRuntime>();
+}
+
+/// See [`graph_sharing::a_first_run_with_more_temporaries_than_the_next_seals`].
+#[test]
+fn wgpu_graph_a_first_run_with_more_temporaries_than_the_next_seals() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_first_run_with_more_temporaries_than_the_next_seals::<WgpuRuntime>();
+}
+
+/// See [`graph_sharing::a_held_output_survives_another_graphs_replay`].
+#[test]
+fn wgpu_graph_a_held_output_survives_another_graphs_replay() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_held_output_survives_another_graphs_replay::<WgpuRuntime>();
+}
+
+/// See [`graph_sharing::an_input_written_between_runs_survives_another_graphs_replay`].
+#[test]
+fn wgpu_graph_an_input_written_between_runs_survives_another_graphs_replay() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::an_input_written_between_runs_survives_another_graphs_replay::<WgpuRuntime>();
+}
+
+/// See [`graph_sharing::an_output_survives_an_earlier_graphs_replay`].
+#[test]
+fn wgpu_graph_an_output_survives_an_earlier_graphs_replay() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::an_output_survives_an_earlier_graphs_replay::<WgpuRuntime>();
+}
+
+/// See [`graph_sharing::a_recording_allocating_a_temporary_its_plan_did_not_seals`].
+#[test]
+fn wgpu_graph_a_recording_allocating_a_temporary_its_plan_did_not_seals() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_recording_allocating_a_temporary_its_plan_did_not_seals::<WgpuRuntime>();
+}
+
+/// See [`graph_sharing::a_recording_skipping_a_temporary_its_plan_made_seals`].
+#[test]
+fn wgpu_graph_a_recording_skipping_a_temporary_its_plan_made_seals() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_recording_skipping_a_temporary_its_plan_made_seals::<WgpuRuntime>();
+}
+
+/// See [`graph_sharing::a_recording_that_keeps_a_planned_temporary_does_not_seal`].
+#[test]
+fn wgpu_graph_a_recording_that_keeps_a_planned_temporary_does_not_seal() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_recording_that_keeps_a_planned_temporary_does_not_seal::<WgpuRuntime>();
+}
+
+/// See [`graph_sharing::a_smaller_graph_fits_in_the_pages_a_larger_one_pinned`].
+#[test]
+fn wgpu_graph_a_smaller_graph_fits_in_the_pages_a_larger_one_pinned() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_smaller_graph_fits_in_the_pages_a_larger_one_pinned::<WgpuRuntime>();
+}
+
+/// See [`graph_sharing::graphs_sharing_pinned_pages_replay_in_any_order`].
+#[test]
+fn wgpu_graph_graphs_sharing_pinned_pages_replay_in_any_order() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::graphs_sharing_pinned_pages_replay_in_any_order::<WgpuRuntime>();
+}
+
+/// See [`graph_sharing::inputs_kept_per_graph_take_no_page_of_their_own`].
+#[test]
+fn wgpu_graph_inputs_kept_per_graph_take_no_page_of_their_own() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::inputs_kept_per_graph_take_no_page_of_their_own::<WgpuRuntime>();
+}
+
+/// See [`graph_sharing::outputs_pack_apart_from_the_shared_room`].
+#[test]
+fn wgpu_graph_outputs_pack_apart_from_the_shared_room() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::outputs_pack_apart_from_the_shared_room::<WgpuRuntime>();
+}
+
+/// See [`graph_sharing::small_buffers_kept_per_graph_take_no_page_of_their_own`].
+#[test]
+fn wgpu_graph_small_buffers_kept_per_graph_take_no_page_of_their_own() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::small_buffers_kept_per_graph_take_no_page_of_their_own::<WgpuRuntime>();
 }

@@ -35,6 +35,11 @@ impl Graph {
     ///
     /// - It blocks only until the device thread accepts the dispatch, never until the device
     ///   runs it.
+    /// - It writes only memory no allocation outside a capture is ever given: the buffers it
+    ///   was recorded with, which their owners hold, the outputs its recording placed, which the
+    ///   graph holds, and the room its temporaries used, which only the temporaries of the
+    ///   stream's other captures share. A buffer allocated between two replays, a fresh upload
+    ///   of a step's inputs say, is never written by one, on every backend that captures.
     /// - A failure also leaves the graph's write set carrying it, so a read of those buffers
     ///   keeps failing until a replay lands.
     ///

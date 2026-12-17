@@ -871,3 +871,127 @@ pub fn a_first_run_with_more_temporaries_than_the_next_seals<R: Runtime>() {
         assert_eq!(read_tiny(&client, &output), vec![3.0; TINY_INPUT_ELEMENTS]);
     });
 }
+
+/// Allocated between replays, as a host upload of a step's inputs is: buffers of `elements`
+/// `f32`, each filled with its own value, so a replay that wrote one is told apart.
+fn sentinels(client: &Client, elements: usize, first: usize, count: usize) -> Vec<(f32, Handle)> {
+    (first..first + count)
+        .map(|index| {
+            let value = 1000.0 + index as f32;
+            let handle = client.create_from_slice(f32::as_bytes(&vec![value; elements]));
+            (value, handle)
+        })
+        .collect()
+}
+
+/// `output = input + temporaries + 1` over `elements` `f32`, through `temporaries` buffers the
+/// work allocates and drops before it ends.
+fn record_temporaries(
+    client: &Client,
+    input: &Handle,
+    output: &Handle,
+    elements: usize,
+    temporaries: usize,
+) -> Graph {
+    let launch = |from: &Handle, into: &Handle| {
+        add_one::launch(
+            client,
+            CubeCount::Static((elements as u32).div_ceil(CUBE), 1, 1),
+            CubeDim::new_1d(CUBE),
+            unsafe { BufferArg::from_raw_parts(from.clone(), elements) },
+            unsafe { BufferArg::from_raw_parts(into.clone(), elements) },
+        );
+    };
+    let bytes = elements * core::mem::size_of::<f32>();
+    let (graph, ()) = client
+        .capture(|| {
+            let held: Vec<Handle> = (0..temporaries).map(|_| client.empty(bytes)).collect();
+            let mut from = input;
+            for temporary in &held {
+                launch(from, temporary);
+                from = temporary;
+            }
+            launch(from, output);
+        })
+        .expect("capture");
+    graph
+}
+
+/// Record two graphs whose temporaries are buffers of `elements` `f32`, then over `rounds`
+/// rounds allocate fresh buffers between replays, replay both graphs, and check that every
+/// buffer allocated so far still holds what it was filled with, and both outputs what their
+/// graph computes. `fresh` buffers are allocated per round; the last `live` rounds' stay alive.
+fn buffers_allocated_between_replays_survive(
+    client: &Client,
+    elements: usize,
+    rounds: usize,
+    fresh: usize,
+    live: usize,
+) {
+    let (first_in, first_out) = (
+        client.create_from_slice(f32::as_bytes(&vec![0.0; elements])),
+        client.empty(elements * core::mem::size_of::<f32>()),
+    );
+    let (second_in, second_out) = (
+        client.create_from_slice(f32::as_bytes(&vec![10.0; elements])),
+        client.empty(elements * core::mem::size_of::<f32>()),
+    );
+    // The second graph's temporaries are carved while the first graph pins the pages its own
+    // took: where a buffer allocated past both captures may land next to them.
+    let first = record_temporaries(client, &first_in, &first_out, elements, 3);
+    let second = record_temporaries(client, &second_in, &second_out, elements, 2);
+    let read_all =
+        |handle: &Handle| f32::from_bytes(&client.read_one(handle.clone()).unwrap()).to_vec();
+
+    let mut alive: Vec<Vec<(f32, Handle)>> = Vec::new();
+    for round in 0..rounds {
+        if alive.len() == live {
+            alive.remove(0);
+        }
+        alive.push(sentinels(client, elements, round * fresh, fresh));
+        unsafe { first.replay() }.expect("replay enqueues");
+        unsafe { second.replay() }.expect("replay enqueues");
+        for (value, handle) in alive.iter().flatten() {
+            let held = read_all(handle);
+            assert!(
+                held.iter().all(|held| held == value),
+                "round {round}: a replay wrote over a buffer of {elements} f32 allocated \
+                 between replays: it holds {} where {value} was written",
+                held.iter().find(|held| *held != value).unwrap()
+            );
+        }
+        assert_eq!(read_all(&first_out), vec![4.0; elements], "round {round}");
+        assert_eq!(read_all(&second_out), vec![13.0; elements], "round {round}");
+    }
+}
+
+/// A small buffer allocated between two replays survives them: no replay writes memory the
+/// allocator may hand to anyone else between replays, a graph's temporaries included. Two graphs
+/// are recorded, so the second one's temporaries are carved once the first one pins every page
+/// of the small-allocation pool. Then buffers are allocated between replays, round after round,
+/// as a host upload of a decode step's token and position is, and each is checked after every
+/// replay that follows it.
+pub fn a_small_buffer_allocated_between_replays_survives_them<R: Runtime>() {
+    let client = R::client(&Default::default());
+    StreamId { value: 3_100_027 }.executes(|| {
+        // Two `i32`'s worth, what a decode step uploads per token.
+        buffers_allocated_between_replays_survive(&client, 2, 16, 8, 4);
+        // A 4 KiB buffer, what the small-allocation pool serves.
+        buffers_allocated_between_replays_survive(&client, TINY_INPUT_ELEMENTS, 16, 8, 4);
+    });
+}
+
+/// [`a_small_buffer_allocated_between_replays_survives_them`] for buffers past the
+/// small-allocation pool: the second graph's temporaries are carved once the first one pins a
+/// page of the arena.
+pub fn a_large_buffer_allocated_between_replays_survives_them<R: Runtime>() {
+    let client = R::client(&Default::default());
+    StreamId { value: 3_100_028 }.executes(|| {
+        // 128 KiB buffers, which the pages kept apart from the arena's fit from the start.
+        buffers_allocated_between_replays_survive(&client, INPUT_ELEMENTS, 16, 4, 4);
+    });
+    StreamId { value: 3_100_029 }.executes(|| {
+        // 8 MiB buffers, past the smallest page.
+        buffers_allocated_between_replays_survive(&client, ELEMENTS, 8, 2, 2);
+    });
+}

@@ -37,7 +37,9 @@ use cubecl_server::memory_management::{Cleanup, MemoryManagement};
 use cubecl_server::{
     info_memory::{InfoMemory, SlotId, StagedInfo},
     logging::ServerLogger,
-    memory_management::{ErrorGraph, FailureId, PageUpdate, SharedMemoryBindings},
+    memory_management::{
+        ErrorGraph, FailureId, ManagedMemoryBinding, PageUpdate, SharedMemoryBindings,
+    },
     stream::{StreamCapture, Tainter},
     timestamp_profiler::TimestampProfiler,
 };
@@ -166,6 +168,21 @@ impl StreamRelocator for WgpuStream {
 
     fn cleanup_memory(&mut self, failures: &mut ErrorGraph) {
         self.memory.cleanup(Cleanup::Explicit, failures);
+    }
+
+    fn move_apart(
+        &mut self,
+        kept: &[ManagedMemoryBinding],
+        submitted: &StreamsSubmitted,
+        failures: &mut ErrorGraph,
+    ) -> Result<(), ServerError> {
+        let mut copier = WgpuRelocationCopier::new(
+            self.device.clone(),
+            self.queue.clone(),
+            self.poison.clone(),
+            submitted,
+        );
+        self.memory.move_apart(kept, &mut copier, failures)
     }
 }
 

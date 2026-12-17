@@ -617,3 +617,17 @@ fn cpu_graph_first_run_with_more_temporaries_than_the_next_seals() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     graph_sharing::a_first_run_with_more_temporaries_than_the_next_seals::<CpuRuntime>();
 }
+
+/// See [`graph_sharing::a_small_buffer_allocated_between_replays_survives_them`].
+#[test]
+fn cpu_graph_a_small_buffer_allocated_between_replays_survives_them() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_small_buffer_allocated_between_replays_survives_them::<CpuRuntime>();
+}
+
+/// See [`graph_sharing::a_large_buffer_allocated_between_replays_survives_them`].
+#[test]
+fn cpu_graph_a_large_buffer_allocated_between_replays_survives_them() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_large_buffer_allocated_between_replays_survives_them::<CpuRuntime>();
+}

@@ -19,7 +19,7 @@
 use crate::WgpuResource;
 use crate::schedule::Addresses;
 use cubecl_core::server::BufferBinding;
-use cubecl_server::memory_management::{PageGuard, SharedMemoryBindings};
+use cubecl_server::memory_management::{ManagedMemoryBinding, PageGuard, SharedMemoryBindings};
 use std::sync::Arc;
 use wgpu::ComputePipeline;
 
@@ -35,14 +35,21 @@ pub struct WgpuGraph {
     /// The recorded tasks, replayed in order.
     pub(crate) tasks: Vec<ReplayTask>,
     /// Every main-pool page the recorded tasks were given memory on, guarded
-    /// so nothing on it moves or is reused while a replay still runs against
-    /// it. Dropped with the graph.
+    /// so nothing on it moves while a replay still runs against it, and its
+    /// free room, where the recorded temporaries sat, is carved only by the
+    /// temporaries of the stream's other captures, which replay in stream order
+    /// with this one. Dropped with the graph.
     pub(crate) _guards: Vec<PageGuard>,
     /// Cross-stream input bindings the recorded tasks reference, pinned for
     /// the graph's lifetime instead of until the next submission, which is
     /// where [`WgpuStream::flush`](super::stream::WgpuStream::flush) releases
     /// them on the normal path.
     pub(crate) _shared: SharedMemoryBindings,
+    /// The memory the recorded run placed as outputs, held for the graph's lifetime: every
+    /// replay writes it, so it is never handed to another allocation, even once the work let
+    /// it go. The recorded run's temporaries sit on the room the stream's graphs share, which
+    /// `_guards` keeps from every allocation but another capture's temporaries.
+    pub(crate) _retained_outputs: Vec<ManagedMemoryBinding>,
     /// The buffers the recorded launches write, deduplicated. A replay that
     /// fails runs none of those launches, so it leaves every one of these as
     /// it was — tainting them is what makes a later read of one fail,

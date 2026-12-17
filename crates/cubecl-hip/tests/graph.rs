@@ -672,3 +672,17 @@ fn hip_graph_sees_host_store_to_imported_atomic_range() {
     let client = HipRuntime::client(&Default::default());
     cubecl_core::runtime_tests::host_memory::test_graph_sees_host_store_to_atomic_range(client);
 }
+
+/// See [`graph_sharing::a_small_buffer_allocated_between_replays_survives_them`].
+#[test]
+fn hip_graph_a_small_buffer_allocated_between_replays_survives_them() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_small_buffer_allocated_between_replays_survives_them::<HipRuntime>();
+}
+
+/// See [`graph_sharing::a_large_buffer_allocated_between_replays_survives_them`].
+#[test]
+fn hip_graph_a_large_buffer_allocated_between_replays_survives_them() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_large_buffer_allocated_between_replays_survives_them::<HipRuntime>();
+}

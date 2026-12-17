@@ -35,7 +35,8 @@ use cubecl_server::compiler::{ArtifactId, KernelLoader};
 #[cfg(feature = "spirv")]
 use cubecl_server::compiler::{ArtifactRoot, compilation_store};
 use cubecl_server::memory_management::{
-    Cleanup, ManagedMemoryHandle, SharedMemoryBindings, StreamMemoryReport,
+    AllocationKind, Cleanup, ManagedMemoryBinding, ManagedMemoryHandle, PageUpdate,
+    SharedMemoryBindings, StreamMemoryReport,
     relocation::{DeviceRelocator, RelocationReason},
 };
 use cubecl_server::{
@@ -47,7 +48,7 @@ use cubecl_server::{
     memory_management::MemoryAllocationMode,
     server::Server,
     storage::{HostImport, ManagedResource, StorageAllocator},
-    stream::{ExecuteScope, ScopedWriter, StreamCapture},
+    stream::{ExecuteScope, Placement, ScopedWriter, StreamCapture},
     stream::{SchedulerMultiStream, SchedulerMultiStreamOptions, SchedulerStrategy},
 };
 use wgpu::ComputePipeline;
@@ -199,6 +200,102 @@ impl<C: WgpuCompiler> WgpuServer<C> {
         }
     }
 
+    /// Reserves room in the separate graph-output arena for every size in `sizes` at once, then
+    /// releases those handles so the recording finds the room free without growing pages.
+    fn reserve_room_apart(&mut self, stream_id: StreamId, sizes: &[u64]) -> Result<(), IoError> {
+        let mut reserved = Vec::with_capacity(sizes.len());
+        for &size in sizes {
+            reserved.push(self.reserve_apart_with_retry(stream_id, size)?);
+        }
+        // Let go together, once all are reserved: each output takes room of its own.
+        drop(reserved);
+        Ok(())
+    }
+
+    /// Reserves `size` bytes of room apart, and when the device is full, reclaims the pages no
+    /// buffer uses and tries once more, as the CPU runtime and the command layer do. Only a
+    /// failure after that aborts the capture being prepared.
+    fn reserve_apart_with_retry(
+        &mut self,
+        stream_id: StreamId,
+        size: u64,
+    ) -> Result<ManagedMemoryHandle, IoError> {
+        let update = self
+            .scheduler
+            .get_or_insert(&stream_id)
+            .capturing
+            .page_update();
+        if update == PageUpdate::Allow {
+            self.scheduler.relocating(stream_id).relocate_when_wanted();
+        }
+        let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
+        match stream
+            .memory
+            .reserve_as(size, update, AllocationKind::GraphOutput, failures)
+        {
+            Ok(handle) => Ok(handle),
+            // Nothing frees a slot of the separate arena, so no retry would find one.
+            Err(err @ IoError::PageSizesExhausted { .. }) => Err(err),
+            Err(err) if update != PageUpdate::Allow || !err.may_succeed_after_reclaim() => Err(err),
+            Err(err) => {
+                log::warn!("wgpu allocation of {size} B failed ({err}); reclaiming and retrying");
+                // A freed wgpu buffer stays alive for the work already recorded with it.
+                drop(self.scheduler.relocating(stream_id).reclaim());
+                let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
+                stream.memory.reserve_as(
+                    size,
+                    PageUpdate::Allow,
+                    AllocationKind::GraphOutput,
+                    failures,
+                )
+            }
+        }
+    }
+
+    /// Prepares the room apart for planned kept buffers and outputs before opening a capture,
+    /// aborting the prepared capture if either step fails.
+    fn prepare_capture_room(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        self.move_planned_kept_apart(stream_id)
+            .and_then(|()| self.reserve_planned_outputs(stream_id))
+            .inspect_err(|_| self.abort_capture(stream_id))
+    }
+
+    fn move_planned_kept_apart(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        let kept: Vec<ManagedMemoryBinding> = self
+            .scheduler
+            .get_or_insert(&stream_id)
+            .capturing
+            .planned_kept()
+            .collect();
+        let result = self.scheduler.relocating(stream_id).move_apart(&kept);
+        // Always drop the strong bindings so kept buffers are never pinned here on `Ok` or `Err`.
+        drop(kept);
+        result?;
+        // Moved, so forgotten: a refusal above leaves it for the next window.
+        self.scheduler
+            .get_or_insert(&stream_id)
+            .capturing
+            .forget_planned_kept();
+        Ok(())
+    }
+
+    fn reserve_planned_outputs(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        let outputs: Vec<u64> = self
+            .scheduler
+            .get_or_insert(&stream_id)
+            .capturing
+            .planned_output_sizes()
+            .collect();
+        self.reserve_room_apart(stream_id, &outputs)
+            .map_err(ServerError::from)
+    }
+
+    fn abort_capture(&mut self, stream_id: StreamId) {
+        let stream = self.scheduler.get_or_insert(&stream_id);
+        stream.info_memory.capture_discard();
+        stream.capturing.abort();
+    }
+
     fn prepare_bindings(
         &mut self,
         stream_id: StreamId,
@@ -298,7 +395,16 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         relocating.relocate_when_wanted();
         let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
         let update = stream.capturing.page_update();
-        let reserved = match stream.memory.reserve(size, update, failures) {
+        // Placed as on every backend with graph support: what the plan found to be an output
+        // of the capture under way off the room the stream's graphs share, its temporaries on
+        // that room, and everything else, work outside a capture, off the room any graph's
+        // replay writes (see `AllocationKind`).
+        let placement = stream.capturing.place(stream_id, size);
+        let kind = match placement {
+            Placement::Output => AllocationKind::GraphOutput,
+            Placement::Pools => stream.capturing.allocation_kind(stream_id),
+        };
+        let reserved = match stream.memory.reserve_as(size, update, kind, failures) {
             Ok(reserved) => reserved,
             // The recording now misses whatever this memory was for, and
             // `end_capture` reports that: the handle stays unbound, and
@@ -314,9 +420,15 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
                 return Err(err);
             }
         };
+        // Taken before the handle moves into the pool: a recorded output's binding outlives
+        // this call, held by the graph it seals into.
+        let binding = memory.to_binding();
         // The handle moves into the pool rather than a clone of it: see
         // `Command::initialize_memory`.
         stream.memory.bind(reserved, memory, 0, failures);
+        stream
+            .capturing
+            .allocated(stream_id, size, binding, placement);
         Ok(())
     }
 
@@ -747,16 +859,34 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         Ok(())
     }
 
+    fn graph_prepare_retry(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
+        self.scheduler.execute_streams(&[stream_id]);
+        let stream = self.scheduler.get_or_insert(&stream_id);
+        if !stream.capturing.prepare_retry(stream_id)? {
+            return Ok(false);
+        }
+        // As `graph_prepare`: the retry's recording guards the pages it touches.
+        self.scheduler
+            .relocating(stream_id)
+            .relocate_device(RelocationReason::Capture);
+        Ok(true)
+    }
+
     fn graph_end_run(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
-        // Refused as on every backend with graph support. wgpu's graphs share
-        // no room, so the plan never places anything and one run settles it:
-        // no fence has to reclaim the run's frees first, and no second run
-        // has anything to learn.
+        // Refused before anything runs, as on every backend with graph support.
+        self.scheduler
+            .get_or_insert(&stream_id)
+            .capturing
+            .ensure_run_ends_by(stream_id)?;
+        // A task still queued in the scheduler holds the buffers it was given, a host write's
+        // destination say, so they would pass for what the run kept. Run them first. A freed
+        // buffer goes back to its pool on the spot on this backend, so no fence has to reclaim
+        // the run's frees: what is alive now is what the work kept.
+        self.scheduler.execute_streams(&[stream_id]);
         self.scheduler
             .get_or_insert(&stream_id)
             .capturing
             .end_run(stream_id)
-            .map(|_| true)
     }
 
     fn graph_start_run(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
@@ -767,13 +897,22 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
     }
 
     fn begin_capture(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        self.scheduler
-            .get_or_insert(&stream_id)
-            .capturing
-            .ensure_planned_by(stream_id)?;
+        let capturing = &self.scheduler.get_or_insert(&stream_id).capturing;
+        capturing.ensure_planned_by(stream_id)?;
+        // A recording with no plan could put an output on room another graph's replay writes.
+        if !capturing.has_plan() {
+            return Err(ServerError::graph_state(
+                "a capture records only after its work was planned: run it once or more \
+                 after `graph_prepare`, each run ended by `graph_end_run`",
+            ));
+        }
         // Materialize the planning run's work queued in the scheduler before the
         // recording window opens.
         self.scheduler.execute_streams(&[stream_id]);
+        // The recording allocates nothing, so a buffer the work kept from a planning run is
+        // moved off the room the stream's graphs share, and room apart is made for the plan's
+        // outputs, as the CPU runtime and `Window::begin` do.
+        self.prepare_capture_room(stream_id)?;
         let stream = self.scheduler.get_or_insert(&stream_id);
 
         stream.capturing.begin(stream_id)?;
@@ -826,6 +965,18 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         // since those launches never ran and now never will.
         let written = stream.capturing.take_recorded();
         let touched: Vec<_> = stream.capturing.drain_touched().collect();
+        // What the recorded run placed as outputs, held for the graph: every replay writes it,
+        // whether or not the work kept it.
+        let retained_outputs: Vec<ManagedMemoryBinding> =
+            stream.capturing.drain_retained_outputs().collect();
+        // A recording that keeps a buffer its planning run did not may have put it on room
+        // another graph's replay writes.
+        let diverged = stream.capturing.finish_recording().map(|divergence| {
+            ServerError::graph_state(format!(
+                "the recorded run kept a buffer its planning run did not, so the graph cannot \
+                 seal: {divergence}"
+            ))
+        });
 
         // A failure raised during the window — a rejected write, a failed or
         // skipped launch — means the recording is missing an operation:
@@ -838,9 +989,10 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
                  an operation and cannot seal: {reason}"
             ))
         });
-        let discarded = match outcome.is_abandoned() {
-            true => Some(outcome.abandoned_error(stream_id, doomed)),
-            false => doomed,
+        let discarded = match (outcome.is_abandoned(), diverged) {
+            (true, _) => Some(outcome.abandoned_error(stream_id, doomed)),
+            (false, Some(diverged)) => Some(doomed.unwrap_or(diverged)),
+            (false, None) => doomed,
         };
         if let Some(err) = discarded {
             stream.info_memory.capture_discard();
@@ -873,6 +1025,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
                 tasks: recording.tasks,
                 _guards: guards,
                 _shared: recording.shared,
+                _retained_outputs: retained_outputs,
                 written,
             },
         );

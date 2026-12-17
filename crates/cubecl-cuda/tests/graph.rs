@@ -535,3 +535,17 @@ fn cuda_graph_capture_lets_another_stream_read() {
     let actual = client.read_one(output.clone()).unwrap();
     assert_eq!(f32::from_bytes(&actual), &[2.0, 3.0, 4.0, 5.0]);
 }
+
+/// See [`graph_sharing::a_small_buffer_allocated_between_replays_survives_them`].
+#[test]
+fn cuda_graph_a_small_buffer_allocated_between_replays_survives_them() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_small_buffer_allocated_between_replays_survives_them::<CudaRuntime>();
+}
+
+/// See [`graph_sharing::a_large_buffer_allocated_between_replays_survives_them`].
+#[test]
+fn cuda_graph_a_large_buffer_allocated_between_replays_survives_them() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_large_buffer_allocated_between_replays_survives_them::<CudaRuntime>();
+}
