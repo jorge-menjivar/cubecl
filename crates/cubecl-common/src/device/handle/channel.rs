@@ -1141,6 +1141,14 @@ mod custom_channel {
     /// client that fills a buffer wakes it at once, so this bounds only how
     /// late it notices a shutdown, never how late it runs work.
     const PARK_STEP_SERVER: Duration = Duration::from_micros(150);
+    /// Number of idle iterations without a full buffer after which the server takes the tasks
+    /// queued so far rather than waiting for the buffer to fill.
+    ///
+    /// A producer that is slower than the server never fills the buffer quickly: waiting for it
+    /// leaves the server idle while whatever is downstream of it starves, and the producer stalls
+    /// as soon as it is one buffer ahead. Taking the partial batch turns the exchange into a
+    /// stream under light load, while a producer that keeps up still hands over full buffers.
+    const PARTIAL_BATCH_SPIN_BUDGET: u32 = 2048;
 
     /// The client has the buffer to fill plus we add a factor of two to account for the double
     /// buffering approach.
@@ -1222,6 +1230,9 @@ mod custom_channel {
                 {
                     let index = self.state.available_index.fetch_add(1, Ordering::Acquire) as usize;
                     if index < CHANNEL_MAX_TASK {
+                        if index == 0 {
+                            self.state.issued_from_here();
+                        }
                         self.state.init_task_at(index, func);
                         self.state.enqueued(1);
                         return Ok(());
@@ -1242,7 +1253,10 @@ mod custom_channel {
 
         /// Forces a flush by filling the remaining buffer with no-op tasks.
         pub fn flush(&self) {
-            self.state.pad_with_noops();
+            if self.state.pad_with_noops() == Some(0) {
+                // This flush starts the buffer: no task of a client did.
+                self.state.issued_from_here();
+            }
         }
     }
 
@@ -1263,8 +1277,10 @@ mod custom_channel {
         server: OnceLock<Thread>,
         /// Whether the server is parked, or about to be ([`Server::park`]).
         parked: AtomicBool,
-        /// The CPU the client that last filled a buffer ran on, which the server follows to its
-        /// last-level cache ([`ServerPlacement`]).
+        /// The CPU the client that started the current buffer ran on, which the server follows
+        /// to its last-level cache ([`ServerPlacement`]). Only clients write it: the server's own
+        /// padding of a partial batch ([`Server::take_partial_batch`]) leaves it as is, or the
+        /// server would follow itself.
         issuer_cpu: AtomicU32,
         /// The runner id (for debugging purposes).
         runner_id: RunnerId,
@@ -1273,21 +1289,24 @@ mod custom_channel {
     impl State {
         /// Fills the rest of the current queue with no-op tasks so a partially
         /// filled buffer reaches [`CHANNEL_MAX_TASK`] and the server swaps it in.
+        /// Answers the first slot it padded, or `None` when the queue was already
+        /// full or flushed.
         ///
         /// Both sides of the protocol go through here, [`DeviceClient::flush`] and
-        /// [`Server::try_shutdown`], so the two copies cannot drift apart.
+        /// the server's [`Server::take_partial_batch`], so the two copies cannot
+        /// drift apart.
         ///
         /// `inline` keeps the client side, which is on the submit path, exactly as it was
         /// when the body was spelled out in [`DeviceClient::flush`].
         #[inline]
-        fn pad_with_noops(&self) {
+        fn pad_with_noops(&self) -> Option<usize> {
             let index_start =
                 self.available_index
                     .fetch_add(CHANNEL_MAX_TASK as u32, Ordering::Acquire) as usize;
 
             // The queue is already flushed.
             if index_start >= CHANNEL_MAX_TASK {
-                return;
+                return None;
             }
 
             // We clamp the number of no-op to the required amount.
@@ -1303,16 +1322,21 @@ mod custom_channel {
 
             let actual_added = index_end - index_start;
             self.enqueued(actual_added as u32);
+            Some(index_start)
+        }
+
+        /// Records the calling client's CPU as the current buffer's issuer. A client calls it
+        /// as it claims a buffer's first slot, so every buffer is credited to a client, before
+        /// the buffer is complete, whoever completes it.
+        fn issued_from_here(&self) {
+            self.issuer_cpu
+                .store(placement::current_cpu(), Ordering::Relaxed);
         }
 
         /// Counts `tasks` more written tasks, and wakes a parked server when
         /// they fill the buffer: the one moment it has work to run.
         fn enqueued(&self, tasks: u32) {
             let count = self.enqueued_count.fetch_add(tasks, Ordering::SeqCst) + tasks;
-            if count as usize >= CHANNEL_MAX_TASK {
-                self.issuer_cpu
-                    .store(placement::current_cpu(), Ordering::Relaxed);
-            }
             if count as usize >= CHANNEL_MAX_TASK
                 && self.parked.load(Ordering::SeqCst)
                 && let Some(server) = self.server.get()
@@ -1363,6 +1387,9 @@ mod custom_channel {
         client_buf: usize,
         buffers: [TaskBuffer; 2],
         ready_to_execute: bool,
+        /// Whether this server already padded the buffer clients now write, which it does at
+        /// most once per buffer ([`Self::take_partial_batch`]).
+        padded: bool,
         /// The last-level cache this thread is kept under, following the client's.
         placement: ServerPlacement,
     }
@@ -1387,6 +1414,7 @@ mod custom_channel {
                 client_buf: 0,
                 buffers,
                 ready_to_execute: false,
+                padded: false,
                 placement: ServerPlacement::default(),
             }
         }
@@ -1407,6 +1435,14 @@ mod custom_channel {
                 if queue_size >= CHANNEL_MAX_TASK {
                     self.fetch();
                     idle_count = 0;
+                    continue;
+                }
+
+                // Once per buffer: a slot a client claimed but has not written yet keeps the
+                // buffer short of full after the padding, and the server then waits for that
+                // write with the backoff below, like for any other.
+                if queue_size > 0 && idle_count >= PARTIAL_BATCH_SPIN_BUDGET && !self.padded {
+                    self.take_partial_batch();
                     continue;
                 }
 
@@ -1485,11 +1521,24 @@ mod custom_channel {
             }
 
             if self.state.enqueued_count.load(Ordering::Acquire) > 0 {
-                self.state.pad_with_noops();
+                self.take_partial_batch();
                 return false;
             }
 
             is_last_ref
+        }
+
+        /// Pads the buffer clients write with no-ops, the way a flush completes it, so the
+        /// tasks queued so far run without waiting for it to fill. At most once per buffer:
+        /// the padding pushes the claim index past the end, and padding again before
+        /// [`Self::fetch`] resets it would only push it further, toward wrapping around.
+        ///
+        /// The issuer's CPU stays the client's ([`State::issued_from_here`]).
+        fn take_partial_batch(&mut self) {
+            if !self.padded {
+                self.padded = true;
+                self.state.pad_with_noops();
+            }
         }
 
         fn execute_tasks(&mut self) {
@@ -1513,6 +1562,7 @@ mod custom_channel {
             );
 
             self.ready_to_execute = true;
+            self.padded = false;
 
             // Reset indices for the new client buffer
             self.state.enqueued_count.store(0, Ordering::SeqCst);
@@ -1521,6 +1571,161 @@ mod custom_channel {
             //
             // It is very important to be the last thing to reset.
             self.state.available_index.store(0, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::device::{DeviceId, DeviceServiceStage};
+        use std::sync::mpsc;
+
+        fn runner_id(index_id: u16) -> RunnerId {
+            RunnerId {
+                device: DeviceId {
+                    // Not a device type any runtime registers.
+                    type_id: 0xC4A7,
+                    index_id,
+                },
+                stage: DeviceServiceStage::Upstream,
+            }
+        }
+
+        /// Asks the server to stop once its last client is gone, and waits for it.
+        fn stop(client: DeviceClient, thread: std::thread::JoinHandle<()>) {
+            client.request_shutdown();
+            drop(client);
+            thread.join().unwrap();
+        }
+
+        /// The server pads a partial batch on its own thread: were that padding to state the
+        /// issuer's CPU, the server would follow itself instead of the client.
+        #[test]
+        fn a_partial_batch_the_server_takes_keeps_the_issuers_cpu() {
+            let mut server = Server::new(runner_id(0));
+            let client = DeviceClient {
+                state: server.state.clone(),
+            };
+            client.enqueue(|| ()).unwrap();
+            #[cfg(all(target_os = "linux", not(miri)))]
+            assert_ne!(
+                server.state.issuer_cpu.load(Ordering::Relaxed),
+                placement::UNKNOWN_CPU,
+                "the client that starts a buffer states its CPU"
+            );
+            // A CPU the server cannot be running on.
+            const ISSUER: u32 = 1 << 20;
+            server.state.issuer_cpu.store(ISSUER, Ordering::Relaxed);
+
+            server.take_partial_batch();
+
+            assert_eq!(
+                server.state.enqueued_count.load(Ordering::Acquire) as usize,
+                CHANNEL_MAX_TASK
+            );
+            assert_eq!(server.state.issuer_cpu.load(Ordering::Relaxed), ISSUER);
+            server.fetch();
+            server.execute_tasks();
+        }
+
+        #[test]
+        #[cfg(not(miri))]
+        fn a_lone_task_runs_without_a_flush() {
+            let (client, thread) = DeviceClient::new(runner_id(1), || ());
+            let (sender, receiver) = mpsc::channel();
+            client.enqueue(move || sender.send(()).unwrap()).unwrap();
+            receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("a task alone in its buffer runs without a flush");
+            stop(client, thread);
+        }
+
+        /// A client that claimed a slot and was preempted before writing it leaves the padded
+        /// buffer one short of full. The server pads once, then waits for that write with its
+        /// usual backoff down to parking, instead of padding again and again: each padding
+        /// pushes the claim index 32 further, toward wrapping around to slots clients would
+        /// claim, and the server would run, twice.
+        #[test]
+        #[cfg(not(miri))]
+        fn a_partial_batch_waits_for_a_claimed_slot_without_padding_again() {
+            let (client, thread) = DeviceClient::new(runner_id(2), || ());
+            let state = client.state.clone();
+            let (sender, receiver) = mpsc::channel();
+
+            // The preempted client's claim, then a task another client writes.
+            let claimed = state.available_index.fetch_add(1, Ordering::Acquire);
+            assert_eq!(claimed, 0);
+            let written = sender.clone();
+            client.enqueue(move || written.send(1).unwrap()).unwrap();
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !state.parked.load(Ordering::SeqCst) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the server never parked while the claimed slot was unwritten \
+                     (claim index {})",
+                    state.available_index.load(Ordering::Relaxed)
+                );
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(
+                state.available_index.load(Ordering::Relaxed) as usize,
+                2 + CHANNEL_MAX_TASK,
+                "the server pads a buffer once"
+            );
+            assert_eq!(
+                state.enqueued_count.load(Ordering::Acquire) as usize,
+                CHANNEL_MAX_TASK - 1
+            );
+            assert!(receiver.try_recv().is_err(), "the buffer is not full yet");
+
+            // The preempted client writes its slot at last.
+            state.init_task_at(0, move || sender.send(0).unwrap());
+            state.enqueued(1);
+            let mut ran = [
+                receiver.recv_timeout(Duration::from_secs(10)).unwrap(),
+                receiver.recv_timeout(Duration::from_secs(10)).unwrap(),
+            ];
+            ran.sort();
+            assert_eq!(ran, [0, 1]);
+
+            drop(state);
+            stop(client, thread);
+        }
+
+        /// #1894's placement still follows a slow issuer whose every buffer the server pads.
+        #[test]
+        #[cfg(all(target_os = "linux", not(miri)))]
+        fn a_slow_issuer_under_another_cache_draws_the_server_there() {
+            use placement::test_support::{SETTLED_BUFFERS, domain_count, domain_of, keep_in};
+            if domain_count() < 2 {
+                return;
+            }
+            std::thread::spawn(|| {
+                // The server inherits the issuer's cache, then the issuer moves.
+                keep_in(0);
+                let (client, thread) = DeviceClient::new(runner_id(3), || ());
+                let server_domain = || {
+                    let (sender, receiver) = mpsc::channel();
+                    client
+                        .enqueue(move || sender.send(placement::current_cpu()).unwrap())
+                        .unwrap();
+                    let cpu = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+                    domain_of(cpu).unwrap()
+                };
+                assert_eq!(server_domain(), 0);
+                keep_in(1);
+                // One task a buffer: each waits for the last to run before it is sent.
+                let mut last = 0;
+                for _ in 0..SETTLED_BUFFERS + 2 {
+                    last = server_domain();
+                }
+                assert_eq!(last, 1, "the server follows the issuer to its cache");
+                stop(client, thread);
+            })
+            .join()
+            .unwrap();
         }
     }
 }
@@ -1691,8 +1896,8 @@ mod tests {
     }
 
     /// A task the last client enqueued without flushing still runs before the runner
-    /// exits. Nothing but the shutdown drain can execute it: the buffer is partial, so
-    /// the main loop never swaps it in on its own.
+    /// exits. The buffer is partial: the shutdown drain runs it if the server did not
+    /// already take it as a partial batch.
     #[test]
     fn test_shutdown_drains_a_task_the_last_client_left_queued() {
         let ran = Arc::new(AtomicUsize::new(0));

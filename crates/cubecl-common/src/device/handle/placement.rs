@@ -7,9 +7,9 @@
 //! different caches pay a cross-cache transfer on each of those crossings, and a decode step
 //! ran about 60% slower when the scheduler happened to place them apart. The scheduler may
 //! also move the issuing thread at any time, so the server follows it: the issuing thread
-//! states the CPU it runs on each time it hands over a full buffer of tasks
-//! ([`current_cpu`]), and the server moves to that CPU's cache once the issuer has settled
-//! there ([`ServerPlacement::follow`]).
+//! states the CPU it runs on each time it starts a buffer of tasks ([`current_cpu`]), and the
+//! server moves to that CPU's cache once the issuer has settled there
+//! ([`ServerPlacement::follow`]).
 
 /// The CPU the calling thread runs on; [`UNKNOWN_CPU`] where the system does not say, and under
 /// Miri, which cannot call `sched_getcpu`.
@@ -129,6 +129,33 @@ impl ServerPlacement {
     }
 }
 
+/// The cache domains of the CPUs the process may run on, for tests elsewhere in the crate.
+#[cfg(all(test, target_os = "linux", not(miri)))]
+pub(crate) mod test_support {
+    pub(crate) const SETTLED_BUFFERS: u32 = super::SETTLED_BUFFERS;
+
+    /// How many last-level caches the process's CPUs sit under; 1 where only one, or where
+    /// the system does not say.
+    pub(crate) fn domain_count() -> usize {
+        super::ProcessCpus::get()
+            .domains
+            .as_ref()
+            .map_or(1, |domains| domains.count())
+    }
+
+    /// The domain of `cpu`.
+    pub(crate) fn domain_of(cpu: u32) -> Option<usize> {
+        super::ProcessCpus::get().domains.as_ref()?.of_cpu(cpu)
+    }
+
+    /// Keeps the calling thread under `domain`'s cache.
+    pub(crate) fn keep_in(domain: usize) {
+        if let Some(domains) = &super::ProcessCpus::get().domains {
+            domains.keep_current_thread(domain);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,6 +223,12 @@ mod linux {
                 of_cpu[cpu] = Some(domain);
             }
             (cpus.len() > 1).then_some(Self { of_cpu, cpus })
+        }
+
+        /// How many domains there are.
+        #[cfg(test)]
+        pub(super) fn count(&self) -> usize {
+            self.cpus.len()
         }
 
         /// The domain of `cpu`, if the process may run on it.
