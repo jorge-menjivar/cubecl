@@ -496,6 +496,7 @@ mod tests {
         builtin::types::{IntegerType, Signedness},
     };
     use rspirv::spirv::{AddressingModel, MemoryModel};
+    use std::sync::Arc;
 
     #[cube(launch)]
     fn shared_memory_copy(output: &mut [u32]) {
@@ -506,20 +507,67 @@ mod tests {
         output[unit] = shared[0];
     }
 
-    #[test]
-    fn ordinary_memory_access_does_not_request_variable_pointers() {
+    /// `UNIT_POS` past the first half of the cube exits before the store.
+    #[cube(launch)]
+    fn terminate_early(output: &mut [u32]) {
+        if UNIT_POS >= 16u32 {
+            terminate!();
+        }
+        output[UNIT_POS as usize] = 1u32;
+    }
+
+    /// A loop at the top level of the kernel, left by `break`.
+    #[cube(launch)]
+    fn break_early(output: &mut [u32]) {
+        let mut count = 0u32;
+        for i in 0..output.len() {
+            if i == UNIT_POS as usize {
+                break;
+            }
+            count += 1u32;
+        }
+        output[UNIT_POS as usize] = count;
+    }
+
+    #[cube]
+    fn double_or_one(x: u32) -> u32 {
+        if x == 0u32 {
+            return 1u32;
+        }
+        x * 2u32
+    }
+
+    /// An inlined function that returns early, called at the top level of the kernel.
+    #[cube(launch)]
+    fn return_early(output: &mut [u32]) {
+        output[UNIT_POS as usize] = double_or_one(UNIT_POS);
+    }
+
+    fn offline_properties() -> DeviceProperties {
         let mut properties = offline_device_properties(32);
         properties.register_address_type(AddressType::U32);
         properties.register_type_usage(ElemType::Index, TypeUsage::all());
         properties.register_type_usage(u32::elem_type_native(), TypeUsage::all());
         properties.register_type_usage(ElemType::Bool, TypeUsage::all());
-        let kernel = shared_memory_copy::SharedMemoryCopy::new(
+        properties
+    }
+
+    /// Compile a kernel with one `&mut [u32]` argument, no device needed.
+    fn compile_offline<K: CubeKernel>(
+        new: impl FnOnce(
+            KernelSettings,
+            Arc<DeviceProperties>,
+            Arc<TargetProperties>,
+            BufferCompilationArg,
+        ) -> K,
+    ) -> crate::SpirvKernel {
+        let kernel = new(
             KernelSettings::new(
                 *CubeDim::new_1d(32),
                 ExecutionMode::Checked,
                 AddressType::U32,
             ),
-            properties.into(),
+            offline_properties().into(),
             Default::default(),
             BufferCompilationArg { inplace: None },
         );
@@ -531,9 +579,31 @@ mod tests {
             },
             ..Default::default()
         };
-        let compiled = crate::SpirvCompiler
+        crate::SpirvCompiler
             .compile(kernel.define(), &options)
-            .unwrap();
+            .unwrap()
+    }
+
+    // The lazy control flag each of these declares in the entry block is gone by the time the
+    // kernel arguments are converted, which inserts at the start of that block.
+    #[test]
+    fn a_kernel_that_terminates_early_compiles() {
+        compile_offline(terminate_early::TerminateEarly::new);
+    }
+
+    #[test]
+    fn a_kernel_that_breaks_out_of_a_loop_compiles() {
+        compile_offline(break_early::BreakEarly::new);
+    }
+
+    #[test]
+    fn a_kernel_that_inlines_an_early_return_compiles() {
+        compile_offline(return_early::ReturnEarly::new);
+    }
+
+    #[test]
+    fn ordinary_memory_access_does_not_request_variable_pointers() {
+        let compiled = compile_offline(shared_memory_copy::SharedMemoryCopy::new);
         let module = compiled.module.unwrap();
         let has_capability = |capability| {
             module
