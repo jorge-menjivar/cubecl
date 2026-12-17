@@ -245,6 +245,22 @@ mod tests {
         assert_eq!(cores, ids(Platform::active_cpus()));
     }
 
+    /// The pool is built on the device's server thread, which its handle may keep under one
+    /// last-level cache. Listing that thread's CPUs alone gave the pool half the machine while
+    /// a cube still had a unit per CPU of the process, so a barrier kernel ran two units to a
+    /// CPU and every crossing waited on the system's scheduler.
+    #[test]
+    fn a_thread_kept_on_one_cpu_still_lists_every_cpu_of_the_process() {
+        let cpus = ids(get_active_cores());
+        let kept = CoreId(cpus[0]);
+        std::thread::spawn(move || {
+            set_for_current(kept);
+            assert_eq!(ids(get_active_cores()), cpus);
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn physical_core_is_a_sibling_no_higher_than_the_cpu_and_its_own_core() {
         for cpu in Platform::active_cpus() {

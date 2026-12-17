@@ -1,6 +1,6 @@
 use crate::processor_times::ProcessorTimes;
 use crate::{compute::affinity, compute::server::CpuServer, device::CpuDevice};
-use cubecl_common::{device::DeviceService, profile::TimingMethod};
+use cubecl_common::{device::DeviceService, device_handle::ProcessCpus, profile::TimingMethod};
 use cubecl_core::{
     MemoryConfiguration,
     device::{DeviceId, ServerUtilitiesHandle},
@@ -177,10 +177,10 @@ impl DeviceService for CpuServer {
             .unwrap_or(system.total_memory()) as usize;
         let logger = cubecl_environment::sync::Arc::new(ServerLogger::default());
 
-        let available_parallelism = std::thread::available_parallelism()
-            .expect("Can't get available parallelism on this platform")
-            .get();
-        let available_parallelism = available_parallelism as u32;
+        // The process's count, not this thread's, which its handle may already keep under one
+        // last-level cache: the threadpool has a worker for each of the process's CPUs, and a
+        // cube wider than that would stack units on shared CPUs.
+        let available_parallelism = ProcessCpus::get().parallelism() as u32;
         let max_cube_dim = (
             available_parallelism,
             available_parallelism,
@@ -210,7 +210,7 @@ impl DeviceService for CpuServer {
             max_bindings: u32::MAX,
             max_shared_memory_size,
             max_cube_count,
-            num_cpu_cores: Some(available_parallelism as u32),
+            num_cpu_cores: Some(available_parallelism),
             num_cpu_physical_cores: affinity::physical_core_count(available_parallelism as usize)
                 .map(|count| count as u32),
             last_level_cache_size: affinity::llc_cache_size(),

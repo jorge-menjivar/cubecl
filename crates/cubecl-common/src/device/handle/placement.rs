@@ -31,9 +31,13 @@ pub(crate) const UNKNOWN_CPU: u32 = u32::MAX;
 /// The CPUs the process may run on, read once before any thread is kept under one cache.
 ///
 /// Threads a device server spawns inherit its cache; those with no launches to stay near, such
-/// as compile workers, spread back over every CPU.
+/// as compile workers, spread back over every CPU. A pool built on a kept server, such as the CPU
+/// runtime's workers, places them over [`cpus`](Self::cpus) rather than the server's own CPUs.
 pub struct ProcessCpus {
     parallelism: usize,
+    /// The CPUs the process may run on, ascending; `None` where the system does not say.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    cpus: Option<std::vec::Vec<usize>>,
     /// `None` where there is only one cache, so no thread is ever kept under one.
     #[cfg(all(target_os = "linux", not(miri)))]
     domains: Option<linux::CacheDomains>,
@@ -46,6 +50,8 @@ impl ProcessCpus {
         CPUS.get_or_init(|| Self {
             parallelism: std::thread::available_parallelism().map_or(1, |threads| threads.get()),
             #[cfg(all(target_os = "linux", not(miri)))]
+            cpus: linux::allowed_cpus(),
+            #[cfg(all(target_os = "linux", not(miri)))]
             domains: linux::CacheDomains::new(),
         })
     }
@@ -53,6 +59,27 @@ impl ProcessCpus {
     /// How many threads the process may run at once.
     pub fn parallelism(&self) -> usize {
         self.parallelism
+    }
+
+    /// The CPUs the process may run on, ascending, by the number the system gives them: those
+    /// of the first caller, before any thread was kept under one cache, so a thread that is
+    /// kept, or that a kept server spawned, still learns every CPU.
+    ///
+    /// Read once per process: a later change to the process's affinity (`taskset`,
+    /// `sched_setaffinity`) or a CPU brought online or offline is not seen.
+    ///
+    /// `None` where the system does not say, and off Linux and under Miri, where no thread
+    /// is ever kept under one cache, so that a thread's own CPUs are the process's. On Linux it
+    /// is `Some` even with a single last-level cache.
+    pub fn cpus(&self) -> Option<&[usize]> {
+        #[cfg(all(target_os = "linux", not(miri)))]
+        {
+            self.cpus.as_deref()
+        }
+        #[cfg(not(all(target_os = "linux", not(miri))))]
+        {
+            None
+        }
     }
 
     /// Lets the calling thread run on every CPU, undoing the cache it inherited from a server.
@@ -262,6 +289,16 @@ mod linux {
                 log::debug!("The thread stays under its cache: sched_setaffinity refused");
             }
         }
+    }
+
+    /// The CPUs the calling thread may run on, ascending; `None` where the system does not say.
+    pub(super) fn allowed_cpus() -> Option<Vec<usize>> {
+        let allowed = CpuSet::allowed()?;
+        Some(
+            (0..libc::CPU_SETSIZE as usize)
+                .filter(|&cpu| allowed.contains(cpu))
+                .collect(),
+        )
     }
 
     /// A set of CPUs as the kernel's affinity calls take it.
