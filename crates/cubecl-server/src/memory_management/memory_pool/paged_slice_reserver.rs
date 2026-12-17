@@ -131,8 +131,9 @@ impl PagedSliceReserver {
         Ok(Some(StorageCopy { source, target }))
     }
 
-    /// Reserve `size` bytes on a page already held, coalescing as it goes. A
-    /// guarded page is carved only when `room` shares it.
+    /// Reserve `size` bytes on a page already held, merging a page's free
+    /// neighbours only when merged ones are what holds them. A guarded page is
+    /// carved only when `room` shares it.
     pub fn try_reserve_sharing(
         &mut self,
         size: u64,
@@ -143,10 +144,10 @@ impl PagedSliceReserver {
             .pages
             .iter_mut()
             .filter(|page| room == PinnedRoom::Share || !page.view().is_guarded)
-            .find_map(|page| {
-                page.coalesce(failures);
-                page.suballocate_bytes(size)
-            })?;
+            // A reservation takes the first free slice that fits, and most of them find one on
+            // the page as it is. Merging the free neighbours walks and renumbers every slice of
+            // the page, so it is only done on a page where merged neighbours hold the request.
+            .find_map(|page| page.suballocate_coalescing(size, failures))?;
         self.largest_alloc_bytes = self.largest_alloc_bytes.max(size);
         Some(handle)
     }
@@ -445,6 +446,80 @@ mod tests {
             .collect();
 
         assert_eq!(pool.view().report().page_count, 2);
+    }
+
+    /// The free and the live slices of the pool's only page.
+    fn slice_counts(pool: &PagedSliceReserver) -> (usize, usize) {
+        let [page] = pool.view().pages() else {
+            panic!("the pool should hold one page");
+        };
+        let summary = page.view().summary_with_blocks(false);
+        (summary.free_count, summary.full_count)
+    }
+
+    /// A reservation that fits a free slice of the page as it is takes that slice and leaves the
+    /// free neighbours apart: merging them walks every slice of the page, which a fit does not
+    /// need.
+    #[test_log::test]
+    fn a_fit_on_the_page_as_it_is_leaves_free_neighbours_apart() {
+        let mut storage = BytesStorage::default();
+        let mut pool = pool();
+        let first = reserve(&mut pool, &mut storage, 8 * KIB);
+        let second = reserve(&mut pool, &mut storage, 8 * KIB);
+        let _third = reserve(&mut pool, &mut storage, 8 * KIB);
+        drop((first, second));
+        // Two free neighbours, the third slice, and the page's free rest.
+        assert_eq!(slice_counts(&pool), (3, 1));
+
+        let fourth = reserve(&mut pool, &mut storage, 4 * KIB);
+
+        assert_eq!(fourth.descriptor().location().slice, 0);
+        // The first slice split into the reservation and its free rest; the second slice and
+        // the page's rest stay as they were.
+        assert_eq!(slice_counts(&pool), (3, 2));
+    }
+
+    /// A reservation that fits only once free neighbours merge still lands on the page, without
+    /// a new one.
+    #[test_log::test]
+    fn a_fit_that_needs_free_neighbours_merged_takes_them_on_the_same_page() {
+        let mut storage = BytesStorage::default();
+        let mut pool = pool();
+        let mut held: Vec<_> = (0..8)
+            .map(|_| reserve(&mut pool, &mut storage, 8 * KIB))
+            .collect();
+        // The page is full; free two neighbours in its middle.
+        drop(held.drain(2..4));
+        assert_eq!(slice_counts(&pool), (2, 6));
+
+        let merged = pool
+            .try_reserve(16 * KIB, &mut ErrorGraph::default())
+            .expect("the two free neighbours together fit the reservation");
+
+        assert_eq!(pool.view().report().page_count, 1);
+        assert_eq!(merged.descriptor().location().slice, 2);
+        assert_eq!(slice_counts(&pool), (0, 7));
+    }
+
+    /// A page whose free neighbours cannot hold a reservation even merged is left unmerged,
+    /// though its free bytes add up to the reservation.
+    #[test_log::test]
+    fn a_page_whose_free_runs_are_too_short_is_left_unmerged() {
+        let mut storage = BytesStorage::default();
+        let mut pool = pool();
+        let mut held: Vec<_> = (0..8)
+            .map(|_| reserve(&mut pool, &mut storage, 8 * KIB))
+            .collect();
+        // The page is full; free a run of two neighbours and a lone slice apart from them:
+        // 24 KiB free, at most 16 KiB of it together.
+        held.remove(5);
+        drop(held.drain(1..3));
+        assert_eq!(slice_counts(&pool), (3, 5));
+
+        let missed = pool.try_reserve(24 * KIB, &mut ErrorGraph::default());
+
+        assert!(missed.is_none(), "no run of free neighbours holds 24 KiB");
+        assert_eq!(slice_counts(&pool), (3, 5));
     }
 
     /// A guarded page is not carved by a reservation that avoids its room.

@@ -158,13 +158,29 @@ impl PageSuballocator {
             .slices
             .iter()
             .position(|slice| slice.is_free() && slice.effective_size() >= effective_size)?;
-        let slice = &mut self.slices[index];
-        let rest = Self::split(slice, size_bytes, effective_size);
-        let handle = slice.handle.clone();
-        if let Some(rest) = rest {
-            self.insert_after(index, rest);
+        Some(self.carve(index, size_bytes, effective_size))
+    }
+
+    /// Reserve `size_bytes` as [`suballocate_bytes`](Self::suballocate_bytes)
+    /// does on the page as it is, and when no free slice fits them but a run
+    /// of free neighbours does, [`coalesce`](Self::coalesce) the page and
+    /// reserve on the merged slice. A page whose free runs are all too short
+    /// is left as it is: merging walks and renumbers every slice, and would
+    /// not make room.
+    pub fn suballocate_coalescing(
+        &mut self,
+        size_bytes: u64,
+        failures: &mut ErrorGraph,
+    ) -> Option<ManagedMemoryHandle> {
+        let effective_size = padded_size(size_bytes, self.alignment)?;
+        match self.room_for(effective_size) {
+            Room::Slice(index) => Some(self.carve(index, size_bytes, effective_size)),
+            Room::FreeNeighbours => {
+                self.coalesce(failures);
+                self.suballocate_bytes(size_bytes)
+            }
+            Room::None => None,
         }
-        Some(handle)
     }
 
     /// Number the page `page_index` in every location its slices carry.
@@ -249,6 +265,43 @@ impl PageSuballocator {
                 ..self.location_base
             });
         }
+    }
+
+    /// Where `effective_size` bytes fit on the page, in one pass over its
+    /// slices: the first free slice that holds them, or else whether a run of
+    /// free neighbours does once merged.
+    fn room_for(&self, effective_size: u64) -> Room {
+        let mut run = 0;
+        let mut run_fits = false;
+        for (index, slice) in self.slices.iter().enumerate() {
+            if !slice.is_free() {
+                run = 0;
+                continue;
+            }
+            let size = slice.effective_size();
+            if size >= effective_size {
+                return Room::Slice(index);
+            }
+            run += size;
+            run_fits |= run >= effective_size;
+        }
+        if run_fits {
+            Room::FreeNeighbours
+        } else {
+            Room::None
+        }
+    }
+
+    /// Serve `size` bytes, `effective_size` once padded, from the free slice
+    /// at `index`, placing the room it leaves right after it.
+    fn carve(&mut self, index: usize, size: u64, effective_size: u64) -> ManagedMemoryHandle {
+        let slice = &mut self.slices[index];
+        let rest = Self::split(slice, size, effective_size);
+        let handle = slice.handle.clone();
+        if let Some(rest) = rest {
+            self.insert_after(index, rest);
+        }
+        handle
     }
 
     /// Place `slice` right after the slice at `index`. Only the slices after
@@ -357,6 +410,16 @@ impl<'a> PageView<'a> {
             })
             .collect()
     }
+}
+
+/// Where a reservation fits on a page.
+enum Room {
+    /// On the free slice at this index, as it is.
+    Slice(usize),
+    /// Only on free neighbours merged together.
+    FreeNeighbours,
+    /// Nowhere, even with every free neighbour merged.
+    None,
 }
 
 /// One slice of a page, as a summary lists it.
