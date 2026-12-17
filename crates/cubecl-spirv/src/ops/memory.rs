@@ -247,13 +247,16 @@ fn lower_shared_explicit(
 ) -> (usize, Vec<Identifier>) {
     module.insert_capability(ctx, Capability::WorkgroupMemoryExplicitLayoutKHR);
 
+    // Every slice is an `Aliased` `Block` at its offset into the one workgroup block, so slices
+    // whose lifetimes do not overlap share bytes: the kernel holds the furthest end of a slice,
+    // not the sum of their sizes.
     let mut shared_size = 0;
     let mut entry_args = vec![];
     for slice in shared_slices {
         let value_ty = slice.value_ty(ctx).get_type(ctx);
         set_operation_result_name(ctx, slice.get_operation(), 0, Some(ident("_spirv_shared")));
         let name = slice.get_result(ctx).unique_name(ctx);
-        shared_size += value_ty.size(ctx);
+        shared_size = shared_size.max(slice.offset(ctx).0 + value_ty.size(ctx));
         entry_args.push(name.clone());
 
         let value_ty = ty_to_spirv_dialect_explicit_layout(ctx, value_ty);
@@ -284,4 +287,107 @@ fn lower_shared_explicit(
         rewriter.replace_operation(ctx, slice.get_operation(), chain.get_operation());
     }
     (shared_size, entry_args)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::SpirvCompiler;
+    use cubecl_core as cubecl;
+    use cubecl_core::{
+        Compiler, VulkanCompilationOptions, WgpuCompilationOptions,
+        ir::{DeviceProperties, ElemType, UIntKind, features::TypeUsage},
+        prelude::*,
+        runtime_tests::offline::offline_device_properties,
+    };
+    use std::sync::Arc;
+
+    /// What NVIDIA's Vulkan driver gives a workgroup.
+    const NVIDIA_VULKAN_SHARED_BYTES: usize = 48 * 1024;
+    /// A matmul's stages, freed once its walk is done.
+    const FIRST_BYTES: usize = 18 * 1024;
+    /// The accumulator its planes merge in, declared once the stages are freed.
+    const SECOND_BYTES: usize = 36 * 1024;
+    // Together they do not fit: only the reuse does.
+    const _: () = assert!(FIRST_BYTES + SECOND_BYTES > NVIDIA_VULKAN_SHARED_BYTES);
+
+    /// Passes each unit's value round through one shared array, frees it, meets, and passes it
+    /// round again through a second, larger one: the shape of a matmul whose planes merge their
+    /// sums in the bytes of the stages the walk freed.
+    #[cube(launch)]
+    fn freed_then_declared(out: &mut [u32], #[comptime] first: usize, #[comptime] second: usize) {
+        let unit = UNIT_POS as usize;
+        let next = (unit + 1) % CUBE_DIM as usize;
+        let mut stages = Shared::<[u32]>::new_slice(first);
+        stages[unit] = UNIT_POS;
+        sync_cube();
+        let passed = stages[next];
+        unsafe { stages.free() };
+        sync_cube();
+        let mut merged = Shared::<[u32]>::new_slice(second);
+        merged[unit] = passed;
+        sync_cube();
+        out[unit] = merged[next];
+    }
+
+    fn properties() -> Arc<DeviceProperties> {
+        let mut properties = offline_device_properties(32);
+        properties.register_address_type(AddressType::U32);
+        for ty in [
+            ElemType::Index,
+            ElemType::UInt(UIntKind::U32),
+            ElemType::Bool,
+        ] {
+            properties.register_type_usage(ty, TypeUsage::all());
+        }
+        Arc::new(properties)
+    }
+
+    /// The shared memory the compiled kernel says it holds, on a device with
+    /// `VK_KHR_workgroup_memory_explicit_layout` or without it.
+    fn shared_size(explicit: bool) -> usize {
+        let kernel = freed_then_declared::FreedThenDeclared::new(
+            KernelSettings::new(
+                *CubeDim::new_1d(32),
+                ExecutionMode::Checked,
+                AddressType::U32,
+            ),
+            properties(),
+            Arc::new(TargetProperties::default()),
+            BufferCompilationArg { inplace: None },
+            FIRST_BYTES / size_of::<u32>(),
+            SECOND_BYTES / size_of::<u32>(),
+        );
+        let options = WgpuCompilationOptions {
+            supports_u64: true,
+            supports_vulkan_compiler: true,
+            supports_msl_compiler: false,
+            vulkan: VulkanCompilationOptions {
+                max_spirv_version: (1, 6),
+                max_vector_size: 4,
+                supports_explicit_smem: explicit,
+                ..Default::default()
+            },
+        };
+        SpirvCompiler
+            .compile(kernel.define(), &options)
+            .unwrap()
+            .shared_size
+    }
+
+    /// With an explicit layout the second array takes the bytes the first freed, so the kernel
+    /// holds the larger of the two, which fits NVIDIA's 48 KiB; their sum would not, and a launch
+    /// validated against the sum was refused though the driver would have run it.
+    #[test]
+    fn an_explicit_layout_holds_the_furthest_end_of_its_slices() {
+        let held = shared_size(true);
+        assert_eq!(held, SECOND_BYTES);
+        assert!(held <= NVIDIA_VULKAN_SHARED_BYTES);
+    }
+
+    /// Without one each slice is a workgroup variable of its own, which no other shares, so the
+    /// kernel holds their sum.
+    #[test]
+    fn an_implicit_layout_holds_every_slice_apart() {
+        assert_eq!(shared_size(false), FIRST_BYTES + SECOND_BYTES);
+    }
 }
