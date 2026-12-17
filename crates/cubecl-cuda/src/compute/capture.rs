@@ -34,15 +34,31 @@ impl GraphDriver for Cuda {
     type Executable = Executable;
 
     fn begin(stream: &mut Stream) -> Result<(), ServerError> {
-        // SAFETY: `stream.sys` is a valid CUDA stream; capture records every
-        // launch issued on it until `cuStreamEndCapture`.
-        // Thread-local, not global: devices recording one collective step each
-        // hold a window open at once, and under global mode the first to close
-        // is refused instantiation while a peer's window still records.
+        // Relaxed, because this thread is the device's: it serves every other
+        // stream while this one records. In thread-local (or global) mode the
+        // driver refuses this thread's potentially unsafe calls for as long as
+        // the capture lasts, and ordinary work on another stream makes two of
+        // them: `cuMemAlloc`, when that stream's upload needs a fresh page, and
+        // `cuMemAllocHost`, when its read grows its pinned staging. Each fails
+        // with CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED and invalidates this
+        // capture. Launches, module loads and syncs for other streams go
+        // through in thread-local mode too, and a read's `cuEventSynchronize`
+        // runs on the reader's own thread.
+        //
+        // Relaxed lifts only that refusal: other streams' work still stays
+        // out of the recording. On the capturing stream itself, a write is
+        // recorded into the graph, and a read or sync waits on an event
+        // recorded inside the capture, which the driver refuses in every mode
+        // (CUDA_ERROR_CAPTURED_EVENT), invalidating the capture. Like
+        // thread-local mode, relaxed lets devices recording one collective
+        // step each hold their windows open at once (#2075).
+        //
+        // SAFETY: `stream.sys` is a valid CUDA stream; the capture records
+        // every launch issued on it until `cuStreamEndCapture`.
         let status = unsafe {
             cudarc::driver::sys::cuStreamBeginCapture_v2(
                 stream.sys,
-                cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+                cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED,
             )
         };
         checked("cuStreamBeginCapture", status)

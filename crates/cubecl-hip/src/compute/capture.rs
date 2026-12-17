@@ -34,15 +34,24 @@ impl GraphDriver for Hip {
     type Executable = Executable;
 
     fn begin(stream: &mut Stream) -> Result<(), ServerError> {
-        // SAFETY: `stream.sys` is a valid HIP stream; capture records every
-        // launch issued on it until `hipStreamEndCapture`.
-        // Thread-local, not global: devices recording one collective step each
-        // hold a window open at once, and under global mode the first to close
-        // is refused instantiation while a peer's window still records.
+        // Relaxed, because this thread is the device's: it serves every other
+        // stream while this one records. HIP follows CUDA's capture modes, and
+        // in thread-local (or global) mode the runtime refuses this thread's
+        // potentially unsafe calls for as long as the capture lasts, among
+        // them the allocations another stream's uploads and reads make here
+        // (`hipMalloc`, `hipHostMalloc`), which invalidates this capture.
+        //
+        // Relaxed lifts only that refusal: other streams' work still stays
+        // out of the recording. Like thread-local mode, relaxed lets devices
+        // recording one collective step each hold their windows open at once
+        // (#2075).
+        //
+        // SAFETY: `stream.sys` is a valid HIP stream; the capture records
+        // every launch issued on it until `hipStreamEndCapture`.
         let status = unsafe {
             cubecl_hip_sys::hipStreamBeginCapture(
                 stream.sys,
-                cubecl_hip_sys::hipStreamCaptureMode_hipStreamCaptureModeThreadLocal,
+                cubecl_hip_sys::hipStreamCaptureMode_hipStreamCaptureModeRelaxed,
             )
         };
         Ok(checked("hipStreamBeginCapture", status)?)
