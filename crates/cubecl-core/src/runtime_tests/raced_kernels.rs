@@ -1,6 +1,7 @@
 //! The kernels of the candidates no autotune picked, launched by its race
-//! alone, are unloaded by an explicit cleanup and load again when the work
-//! launches them; a kernel the work launched stays loaded.
+//! alone, are unloaded by the second explicit cleanup that finds them idle and
+//! load again when the work launches them; a kernel the work launched stays
+//! loaded.
 //!
 //! Not part of `testgen_all`: it counts the kernels the whole process loads,
 //! so it needs a process to itself. A runtime calls it from an integration
@@ -57,8 +58,9 @@ fn launch_every_value(client: &Client, output: &Handle) -> usize {
 
 /// Autotunes between three kernels, so at least one of them is launched by
 /// the race alone: one is picked, and at most one other runs as the work
-/// before the tune decides. A cleanup unloads it, and its launch by the work
-/// loads it again; once the work launched every kernel, a cleanup keeps them.
+/// before the tune decides. The second cleanup that finds it idle unloads it,
+/// and its launch by the work loads it again; once the work launched every
+/// kernel, cleanups keep them.
 pub fn a_cleanup_unloads_the_kernels_only_a_race_launched<R: Runtime>() {
     static TUNER: LocalTuner<String, String> = LocalTuner::new("raced_kernels");
     let key = format!(
@@ -85,6 +87,9 @@ pub fn a_cleanup_unloads_the_kernels_only_a_race_launched<R: Runtime>() {
     TUNER.execute(&id, &client, set, (client.clone(), output.clone()));
     let _ = client.read_one(output.clone()).unwrap();
 
+    // The first cleanup spares what was launched since the last one: the
+    // second, with nothing launched between, unloads it.
+    client.memory_cleanup().expect("no stream records a graph");
     client.memory_cleanup().expect("no stream records a graph");
     let reloaded = launch_every_value(&client, &output);
     assert!(
@@ -92,6 +97,7 @@ pub fn a_cleanup_unloads_the_kernels_only_a_race_launched<R: Runtime>() {
         "the kernels only the race launched load again, {reloaded} did"
     );
 
+    client.memory_cleanup().expect("no stream records a graph");
     client.memory_cleanup().expect("no stream records a graph");
     assert_eq!(
         launch_every_value(&client, &output),
