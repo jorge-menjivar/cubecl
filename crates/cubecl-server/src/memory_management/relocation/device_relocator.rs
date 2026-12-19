@@ -22,6 +22,8 @@ pub trait DeviceRelocator {
     fn relocation_need(&mut self, scope: RelocationScope) -> RelocationNeed;
 
     /// Move what the memory of `scope` holds on outdated pages, for `reason`.
+    /// An explicit one first sizes the pages to the largest allocation still
+    /// alive, which may outdate the current pages.
     ///
     /// # Guarantees
     ///
@@ -55,9 +57,13 @@ pub trait DeviceRelocator {
     }
 
     /// Give back everything the relocating stream's memory holds and nothing
-    /// needs: what the outdated pages still hold moves first, while the
-    /// current pages keep the room it moves into, then every page left empty
-    /// goes back.
+    /// needs: the pages are sized to the largest allocation still alive, what
+    /// larger or outdated pages still hold moves onto them, then every page
+    /// left empty goes back.
+    ///
+    /// The relocation runs even with nothing outdated: sizing the pages is
+    /// what outdates pages a past peak grew. It moves nothing when the pages
+    /// already fit what is alive.
     ///
     /// # Guarantees
     ///
@@ -69,7 +75,7 @@ pub trait DeviceRelocator {
     /// [`refuse_while_recording`](Self::refuse_while_recording).
     fn reclaim(&mut self) -> Result<(), ServerError> {
         self.refuse_while_recording()?;
-        self.relocate(RelocationReason::Explicit);
+        self.relocate_memory(RelocationScope::Stream, RelocationReason::Explicit);
         self.cleanup_memory();
         Ok(())
     }
@@ -170,13 +176,15 @@ mod tests {
         assert_eq!(device.steps, ["relocate", "cleanup"]);
     }
 
+    /// Nothing outdated yet, the relocation still runs: sizing the pages to
+    /// what is alive is what outdates the ones a past peak grew.
     #[test]
-    fn a_reclaim_with_nothing_outdated_only_cleans_up() {
+    fn a_reclaim_with_nothing_outdated_still_fits_the_pages() {
         let mut device = device(RelocationNeed::Nothing);
 
         device.reclaim().expect("nothing should record");
 
-        assert_eq!(device.steps, ["cleanup"]);
+        assert_eq!(device.steps, ["relocate", "cleanup"]);
     }
 
     #[test]

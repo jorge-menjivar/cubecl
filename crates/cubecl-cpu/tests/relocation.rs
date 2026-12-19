@@ -9,6 +9,7 @@ use cubecl_cpu::CpuRuntime;
 #[test]
 fn relocation() {
     relocation::relocation_moves_live_bytes_off_outdated_pages::<CpuRuntime>();
+    relocation::an_explicit_cleanup_fits_the_pages_to_what_is_alive::<CpuRuntime>();
     // A read-back on the CPU points into the memory it read.
     relocation::a_held_read_back_keeps_its_allocation_in_place::<CpuRuntime>();
 }

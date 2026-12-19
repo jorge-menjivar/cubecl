@@ -209,7 +209,9 @@ impl ArenaReserver {
     /// Release what the current pool no longer needs, and drop every outdated
     /// pool that has drained. An arena left holding no page carves the
     /// smallest pages again: its page size follows the largest allocation
-    /// served since it was last empty, not the largest it ever served.
+    /// served since it was last empty, not the largest it ever served (and,
+    /// past an explicit relocation, since then: see
+    /// [`fit_pages_to_live`](Self::fit_pages_to_live)).
     pub fn cleanup<Storage: StorageAllocator>(
         &mut self,
         storage: &mut Storage,
@@ -227,6 +229,11 @@ impl ArenaReserver {
     /// go back to the driver. `reason` decides whether a target may take a
     /// new page.
     ///
+    /// An explicit relocation first sizes the pages to the largest allocation
+    /// still alive (see [`fit_pages_to_live`](Self::fit_pages_to_live)), and
+    /// may take pages of that size to empty larger ones: what a peak left
+    /// alive moves onto pages its own size, and the peak's pages go back.
+    ///
     /// A plan whose copies fail is abandoned: every allocation stays where it
     /// was. Targets are freed only once every later use of them runs after the
     /// copies.
@@ -237,10 +244,13 @@ impl ArenaReserver {
         reason: RelocationReason,
         failures: &mut ErrorGraph,
     ) {
+        if reason == RelocationReason::Explicit {
+            self.fit_pages_to_live();
+        }
         if self.outdated.is_empty() {
             return;
         }
-        let relocation = self.plan(reason.room(), storage, failures);
+        let relocation = self.plan(reason, storage, failures);
         if relocation.is_empty() {
             self.decider.stalled(&self.state());
             return;
@@ -354,6 +364,79 @@ impl ArenaReserver {
         });
     }
 
+    /// Carve pages sized to the largest allocation the arena still holds, when
+    /// they are smaller than the pages it carves now. The pages follow the
+    /// largest allocation served since the last explicit cleanup, not the
+    /// largest ever served: a peak such as an autotune or a long warm-up would
+    /// otherwise leave every later page at its size for as long as anything
+    /// stays alive, a cache or a graph's buffers.
+    ///
+    /// The pool of the old size is outdated, emptied by the relocation this
+    /// precedes and drained by the cleanup after it. An outdated pool whose
+    /// pages already have the size carves again, so what it holds stays.
+    /// Nothing changes when every slot is taken.
+    fn fit_pages_to_live(&mut self) {
+        let largest = core::iter::once(self.current())
+            .chain(self.outdated())
+            .flat_map(|pool| pool.view().pages())
+            .flat_map(|page| page.view().slices)
+            .filter(|slice| !slice.is_free())
+            .map(|slice| slice.storage.size())
+            .max()
+            .unwrap_or(0);
+        let page_size = match self.sizing.fit(largest, self.sizing.min_page_bytes) {
+            Fit::Fits => self.sizing.min_page_bytes,
+            Fit::Grow { page_size_bytes } => page_size_bytes,
+            Fit::TooLarge => return,
+        };
+        if page_size >= self.current_page_size {
+            return;
+        }
+        let slots = &self.slots;
+        let reinstated = self.outdated.iter().position(|&slot| {
+            slots[slot]
+                .as_ref()
+                .is_some_and(|pool| pool.page_size_bytes() == page_size)
+        });
+        let slot = match reinstated {
+            Some(at) => self.outdated.remove(at),
+            None => {
+                let Some(slot) = self.slots.iter().position(Option::is_none) else {
+                    return;
+                };
+                self.slots[slot] = Some(PagedSliceReserver::new(
+                    self.sizing.layout(page_size, self.first_index + slot as u8),
+                ));
+                slot
+            }
+        };
+        self.outdated.push(self.current);
+        self.current = slot;
+        self.current_page_size = page_size;
+        self.logger.log_memory(
+            |level| !matches!(level, MemoryLogLevel::Disabled),
+            || {
+                format!(
+                    "[{}] Carving pages of {} again, the largest allocation alive:\n{self}",
+                    self.name,
+                    BytesFormat::from_byte_count(page_size)
+                )
+            },
+        );
+    }
+
+    /// Where a move off a page of `page_bytes` may put what it moves, for
+    /// `reason`: an explicit relocation may also take a new page of the
+    /// current size when that is smaller than the page it empties.
+    fn room_for(&self, reason: RelocationReason, page_bytes: u64) -> TargetRoom {
+        match reason {
+            RelocationReason::Explicit if page_bytes > self.current_page_size => {
+                TargetRoom::MayAllocate
+            }
+            reason => reason.room(),
+        }
+    }
+
     /// Carve the smallest pages again once the arena holds no page at all, so
     /// a page that was sized for a past allocation is not allocated again for
     /// a small one.
@@ -374,19 +457,23 @@ impl ArenaReserver {
     /// outdated pages [the analysis](OutdatedPages::into_plan) plans to empty,
     /// so those pools drain instead of waiting on their longest-lived slice.
     ///
-    /// `room` says whether a target may take a new page when the room held
-    /// runs out. Nothing moves yet: the caller copies the bytes and hands the
-    /// [`LandedRelocation`] back to [`land`](Self::land).
+    /// [`room_for`](Self::room_for) says, page by page, whether a target may
+    /// take a new page when the room held runs out. Nothing moves yet: the
+    /// caller copies the bytes and hands the [`LandedRelocation`] back to
+    /// [`land`](Self::land).
     fn plan<Storage: StorageAllocator>(
         &mut self,
-        room: TargetRoom,
+        reason: RelocationReason,
         storage: &mut Storage,
         failures: &mut ErrorGraph,
     ) -> RelocationLander {
         let plan = OutdatedPages::new(self.outdated_pages()).into_plan();
         let moves = plan
             .into_iter()
-            .filter_map(|page| self.plan_page(page, room, storage, failures))
+            .filter_map(|page| {
+                let room = self.room_for(reason, page.size_bytes);
+                self.plan_page(page, room, storage, failures)
+            })
             .flatten()
             .collect();
         // SAFETY: each move's target is a fresh reservation on the current
@@ -722,6 +809,114 @@ mod tests {
                 .try_reserve(MIB, PinnedRoom::Avoid, &mut ErrorGraph::default())
                 .is_some()
         );
+    }
+
+    fn relocate_explicitly(arena: &mut ArenaReserver, storage: &mut BookkeepingStorageAllocator) {
+        arena.relocate(
+            storage,
+            &mut LandingRelocationCopier,
+            RelocationReason::Explicit,
+            &mut ErrorGraph::default(),
+        );
+        arena.cleanup(storage, 0, Cleanup::Explicit, &mut ErrorGraph::default());
+    }
+
+    /// The pages a peak grew go back with an explicit cleanup even while
+    /// something smaller stays alive on them: it moves onto pages its own
+    /// size, and later reservations carve pages of that size.
+    #[test]
+    fn an_explicit_cleanup_fits_the_pages_to_what_is_alive() {
+        let mut storage = BookkeepingStorageAllocator { limit: u64::MAX };
+        let mut arena = arena(PageSizing::new(
+            2 * MIB,
+            &MemoryDeviceProperties::new(1024 * MIB, 32),
+        ));
+        drop(reserve(&mut arena, &mut storage, 100 * MIB).expect("the peak should grow a page"));
+        let kept = reserve(&mut arena, &mut storage, 10 * MIB).expect("the page should have room");
+        let peak_pool = kept.descriptor().location().pool;
+        assert_eq!(arena.current_page_size, 101 * MIB);
+
+        relocate_explicitly(&mut arena, &mut storage);
+
+        assert_eq!(arena.current_page_size, 11 * MIB);
+        assert_ne!(kept.descriptor().location().pool, peak_pool, "moved");
+        assert!(arena.outdated.is_empty(), "the peak's pool drained");
+        let pages: Vec<u64> = arena
+            .current()
+            .view()
+            .pages()
+            .iter()
+            .map(|page| page.view().size_bytes)
+            .collect();
+        assert_eq!(pages, [11 * MIB]);
+    }
+
+    /// Pages that already fit what is alive stay as they are.
+    #[test]
+    fn an_explicit_cleanup_keeps_pages_that_fit_what_is_alive() {
+        let mut storage = BookkeepingStorageAllocator { limit: u64::MAX };
+        let mut arena = arena(sizing());
+        let kept = reserve(&mut arena, &mut storage, 10 * MIB).expect("a slot should be free");
+        let before = kept.descriptor().location();
+
+        relocate_explicitly(&mut arena, &mut storage);
+
+        assert_eq!(arena.current_page_size, 11 * MIB);
+        assert_eq!(kept.descriptor().location(), before);
+    }
+
+    /// An outdated pool whose pages have the size carves again, so what it
+    /// holds is not copied to pages of the very same size.
+    #[test]
+    fn an_explicit_cleanup_carves_from_an_outdated_pool_of_the_size() {
+        let mut storage = BookkeepingStorageAllocator { limit: u64::MAX };
+        let mut arena = arena(PageSizing::new(
+            2 * MIB,
+            &MemoryDeviceProperties::new(1024 * MIB, 32),
+        ));
+        let kept = reserve(&mut arena, &mut storage, 10 * MIB).expect("a slot should be free");
+        let before = kept.descriptor().location();
+        drop(reserve(&mut arena, &mut storage, 100 * MIB).expect("the peak should grow a page"));
+        assert_eq!(arena.outdated.len(), 2, "the first pool and the kept one");
+
+        relocate_explicitly(&mut arena, &mut storage);
+
+        assert_eq!(arena.current_page_size, 11 * MIB);
+        assert_eq!(kept.descriptor().location(), before, "not moved");
+        assert!(arena.outdated.is_empty(), "the others drained");
+    }
+
+    /// An arena holding nothing alive carves the smallest pages again.
+    #[test]
+    fn an_explicit_cleanup_with_nothing_alive_carves_the_smallest_pages() {
+        let mut storage = BookkeepingStorageAllocator { limit: u64::MAX };
+        let mut arena = arena(sizing());
+        drop(reserve(&mut arena, &mut storage, 10 * MIB).expect("a slot should be free"));
+
+        relocate_explicitly(&mut arena, &mut storage);
+
+        assert_eq!(arena.current_page_size, 2 * MIB);
+        assert!(arena.current().view().pages().is_empty());
+        assert!(arena.outdated.is_empty());
+    }
+
+    /// Only an explicit relocation fits the pages: one for pressure leaves
+    /// them at the peak's size.
+    #[test]
+    fn a_relocation_for_pressure_keeps_the_page_size() {
+        let mut storage = BookkeepingStorageAllocator { limit: u64::MAX };
+        let mut arena = arena(sizing());
+        let _kept = reserve(&mut arena, &mut storage, MIB).expect("1 MiB should fit a page");
+        drop(reserve(&mut arena, &mut storage, 10 * MIB).expect("a slot should be free"));
+
+        arena.relocate(
+            &mut storage,
+            &mut LandingRelocationCopier,
+            RelocationReason::MemoryPressure,
+            &mut ErrorGraph::default(),
+        );
+
+        assert_eq!(arena.current_page_size, 11 * MIB);
     }
 
     /// A relocation that finds nothing to move settles, and is not wanted

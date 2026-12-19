@@ -26,6 +26,8 @@ pub struct MovablePage {
     /// The allocations to move, as their owners hold them, in the page's
     /// offset order (Arrival).
     pub live: Vec<LiveAllocation>,
+    /// The bytes the page holds from the device, which emptying it gives back.
+    pub size_bytes: u64,
 }
 
 /// One live allocation on an outdated page.
@@ -78,7 +80,10 @@ impl MovablePage {
                 size_bytes: slice.storage.size(),
             })
             .collect();
-        (!live.is_empty()).then_some(Self { live })
+        (!live.is_empty()).then_some(Self {
+            live,
+            size_bytes: page.view().size_bytes,
+        })
     }
 
     /// The bytes moving this page's allocations copies.

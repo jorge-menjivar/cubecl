@@ -1,6 +1,8 @@
 //! The adaptive memory on a runtime's device: an allocation the pages held no
 //! longer fit outdates the pool holding them, and an explicit cleanup
-//! relocates what is still live on it, bytes included.
+//! relocates what is still live on it, bytes included. An explicit cleanup
+//! also sizes the pages to the largest allocation still alive, so a peak's
+//! pages do not outlive it.
 //!
 //! Not part of `testgen_all`: each check reads what the whole memory holds, so
 //! it needs a process to itself. A runtime calls these from an integration
@@ -26,18 +28,53 @@ pub fn relocation_moves_live_bytes_off_outdated_pages<R: Runtime>() {
     let kept = client.create_from_slice(&pattern);
     let (page_size, _) = adaptive(&client);
     // Larger than `kept`'s page: the pool holding it is outdated, and a pool
-    // carving larger pages takes over.
+    // carving larger pages takes over. `large` stays alive, so the cleanup
+    // keeps pages its size.
     let large = client.empty(page_size as usize + MIB);
     assert_eq!(adaptive(&client).1, 1, "`kept`'s page is outdated");
+    let room = client.empty(page_size as usize + MIB);
 
-    // The cleanup relocates before it releases anything: the page `large`
+    // The cleanup relocates before it releases anything: the page `room`
     // leaves free is the room `kept` moves into.
-    drop(large);
+    drop(room);
     client.memory_cleanup().expect("no stream records a graph");
 
     assert_eq!(adaptive(&client).1, 0, "the outdated pool is gone");
     let bytes = client.read_one(kept).unwrap();
     assert_eq!(bytes.len(), KEPT_SIZE, "the read-back ran");
+    assert_eq!(
+        &bytes[..],
+        &pattern[..],
+        "the bytes moved with the allocation"
+    );
+    drop(large);
+}
+
+/// An explicit cleanup sizes the pages to the largest allocation still alive:
+/// what a peak left on its pages moves onto pages its own size, bytes
+/// included, and the peak's pages go back.
+pub fn an_explicit_cleanup_fits_the_pages_to_what_is_alive<R: Runtime>() {
+    let client = R::client(&Default::default());
+    client.memory_cleanup().expect("no stream records a graph");
+
+    let (page_size, _) = adaptive(&client);
+    let peak = client.empty(page_size as usize + 64 * MIB);
+    let (peak_page_size, _) = adaptive(&client);
+    // Carved after the peak, on the peak's page.
+    let pattern = pattern(KEPT_SIZE);
+    let kept = client.create_from_slice(&pattern);
+
+    drop(peak);
+    client.memory_cleanup().expect("no stream records a graph");
+
+    let (fitted, outdated) = adaptive(&client);
+    assert!(
+        fitted < peak_page_size,
+        "pages of {fitted} bytes, the peak's were {peak_page_size}"
+    );
+    assert!(fitted >= KEPT_SIZE as u64, "pages of {fitted} bytes");
+    assert_eq!(outdated, 0, "the peak's pool is gone");
+    let bytes = client.read_one(kept).unwrap();
     assert_eq!(
         &bytes[..],
         &pattern[..],
@@ -56,8 +93,10 @@ pub fn a_held_read_back_keeps_its_allocation_in_place<R: Runtime>() {
     let kept = client.create_from_slice(&pattern);
     let read = client.read_one(kept.clone()).unwrap();
     let (page_size, _) = adaptive(&client);
+    // `large` stays alive, so the cleanup keeps pages its size; `room`
+    // leaves one free that `kept` could move into.
     let large = client.empty(page_size as usize + MIB);
-    drop(large);
+    drop(client.empty(page_size as usize + MIB));
 
     client.memory_cleanup().expect("no stream records a graph");
     assert_eq!(
@@ -84,6 +123,7 @@ pub fn a_held_read_back_keeps_its_allocation_in_place<R: Runtime>() {
     );
     let bytes = client.read_one(kept).unwrap();
     assert_eq!(&bytes[..], &pattern[..], "the bytes moved with it");
+    drop(large);
 }
 
 fn pattern(size: usize) -> Vec<u8> {

@@ -1,10 +1,13 @@
 //! Relocation on the device, see [`cubecl_core::runtime_tests::relocation`].
-//! One test per binary: each reads what the whole memory holds.
+//!
+//! The checks run in one test, in turn: each reads what the whole memory
+//! holds, which a test running beside it would change.
 
 use cubecl_core::runtime_tests::relocation;
 use cubecl_wgpu::WgpuRuntime;
 
 #[test]
-fn relocation_moves_live_bytes_off_outdated_pages() {
+fn relocation() {
     relocation::relocation_moves_live_bytes_off_outdated_pages::<WgpuRuntime>();
+    relocation::an_explicit_cleanup_fits_the_pages_to_what_is_alive::<WgpuRuntime>();
 }

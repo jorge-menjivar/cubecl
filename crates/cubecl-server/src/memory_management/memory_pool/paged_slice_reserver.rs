@@ -84,6 +84,11 @@ impl PagedSliceReserver {
         self
     }
 
+    /// The size every page of the pool is allocated at.
+    pub fn page_size_bytes(&self) -> u64 {
+        self.layout.page_size_bytes
+    }
+
     /// A [`PagedView`] of the pool.
     pub fn view(&self) -> PagedView<'_> {
         PagedView::new(self)
