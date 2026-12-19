@@ -93,18 +93,19 @@ fn c_text(chars: &[c_char]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Lets CubeCL compile CUDA kernels in worker processes that are this
+/// Lets `CubeCL` compile CUDA kernels in worker processes that are this
 /// executable started again. Call it first thing in `main`, before anything
 /// that writes to the standard output, spawns threads or opens files:
 ///
 /// ```no_run
 /// fn main() {
 ///     cubecl_cuda::init_compiler_workers();
-///     // ...
+///     run();
 /// }
+/// # fn run() {}
 /// ```
 ///
-/// In the application it returns at once. In a worker CubeCL started, it
+/// In the application it returns at once. In a worker `CubeCL` started, it
 /// compiles what the application sends and exits the process when the
 /// application closes it or exits, never returning.
 ///
@@ -178,18 +179,38 @@ mod workers {
     /// This executable, started with no arguments, its first one telling it apart in a
     /// process list.
     fn this_executable() -> Command {
-        // The executable as it runs, even when the file was replaced or deleted since.
-        let path = match cfg!(target_os = "linux") {
-            true => std::path::PathBuf::from("/proc/self/exe"),
-            false => std::env::current_exe().unwrap_or_default(),
-        };
         let mut name = std::env::args_os()
             .next()
             .unwrap_or_else(|| OsString::from("cubecl"));
         name.push(" (cubecl compiler worker)");
-        let mut command = Command::new(path);
+        let mut command = Command::new(running_executable());
         command.arg0(name);
         command
+    }
+
+    /// The executable this process runs: by its path while the path still names it, so a
+    /// process list shows a worker by the executable's name, else through `/proc/self/exe`,
+    /// which names it even once the file was replaced or deleted.
+    fn running_executable() -> std::path::PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let same = |path: &std::path::Path| {
+                let (Ok(named), Ok(running)) =
+                    (std::fs::metadata(path), std::fs::metadata("/proc/self/exe"))
+                else {
+                    return false;
+                };
+                named.dev() == running.dev() && named.ino() == running.ino()
+            };
+            match std::env::current_exe() {
+                Ok(path) if same(&path) => path,
+                _ => std::path::PathBuf::from("/proc/self/exe"),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        std::env::current_exe().unwrap_or_default()
     }
 
     /// Makes the command that starts a worker, before the pool adds what

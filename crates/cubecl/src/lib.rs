@@ -76,7 +76,7 @@ pub use cubecl_server::prune;
 /// other reason to depend on `cubecl-runtime` directly.
 pub use cubecl_runtime::logging;
 
-/// Lets CubeCL compile kernels in worker processes that are this executable
+/// Lets `CubeCL` compile kernels in worker processes that are this executable
 /// started again, where a runtime's compiler gains from it: CUDA's NVRTC
 /// compiles one kernel at a time per process. Call it first thing in `main`,
 /// before anything that writes to the standard output, spawns threads or
@@ -85,11 +85,12 @@ pub use cubecl_runtime::logging;
 /// ```no_run
 /// fn main() {
 ///     cubecl::init_compiler_workers();
-///     // ...
+///     run();
 /// }
+/// # fn run() {}
 /// ```
 ///
-/// In the application it returns at once; in a worker CubeCL started, it
+/// In the application it returns at once; in a worker `CubeCL` started, it
 /// serves and exits the process, never returning. Without this call kernels
 /// compile in the application's process. A build with no such runtime does
 /// nothing here. See `compilation.compiler_processes` in the configuration.
