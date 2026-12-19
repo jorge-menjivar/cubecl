@@ -832,9 +832,13 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         // The pipelines of the candidates no tune picked hold device memory as
         // well. wgpu keeps a pipeline alive while submitted work uses it.
         self.pipelines.unload_raced();
-        self.scheduler
-            .get_or_insert(&stream_id)
-            .complete_import_releases()
+        let stream = self.scheduler.get_or_insert(&stream_id);
+        stream.complete_import_releases()?;
+        // wgpu destroys a buffer or a pipeline let go of once it has seen the
+        // submissions using it finish, at its next poll: an idle process would
+        // otherwise hold every page the cleanup gave back until its next
+        // submission.
+        stream.release_finished()
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {

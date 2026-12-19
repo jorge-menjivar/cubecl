@@ -103,8 +103,10 @@ pub trait DeviceRelocator {
         self.relocate_outdated(RelocationScope::Stream, reason);
     }
 
-    /// Relocate every stream's memory for `reason`, unless a graph records or
-    /// nothing is outdated anywhere.
+    /// Relocate every stream's memory for `reason`, unless a graph records.
+    /// Nothing outdated anywhere, it runs anyway when the reason
+    /// [fits the pages](RelocationReason::fits_pages), which is what outdates
+    /// the ones a past peak grew; otherwise it has nothing to move.
     ///
     /// What a capture does before its warmup: a recording may touch memory
     /// any stream owns, and every page it touches is guarded for the graph's
@@ -114,7 +116,10 @@ pub trait DeviceRelocator {
     ///
     /// Moves nothing while a stream records a graph.
     fn relocate_device(&mut self, reason: RelocationReason) {
-        self.relocate_outdated(RelocationScope::Device, reason);
+        let need = self.relocation_need(RelocationScope::Device);
+        if need != RelocationNeed::Recording && (reason.fits_pages() || need.has_outdated()) {
+            self.relocate_memory(RelocationScope::Device, reason);
+        }
     }
 
     /// Relocate the memory of `scope` for `reason`, unless a graph records or
@@ -221,5 +226,25 @@ mod tests {
         settled.relocate_device(RelocationReason::Capture);
 
         assert_eq!(settled.steps, ["relocate"]);
+    }
+
+    /// Nothing outdated, a capture's relocation still runs: it sizes the
+    /// pages its graph will guard to what is alive.
+    #[test]
+    fn a_capture_relocation_with_nothing_outdated_still_fits_the_pages() {
+        let mut fitting = device(RelocationNeed::Nothing);
+
+        fitting.relocate_device(RelocationReason::Capture);
+
+        assert_eq!(fitting.steps, ["relocate"]);
+    }
+
+    #[test]
+    fn a_device_relocation_for_pressure_with_nothing_outdated_does_not_run() {
+        let mut nothing = device(RelocationNeed::Nothing);
+
+        nothing.relocate_device(RelocationReason::MemoryPressure);
+
+        assert!(nothing.steps.is_empty());
     }
 }

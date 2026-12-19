@@ -244,7 +244,7 @@ impl ArenaReserver {
         reason: RelocationReason,
         failures: &mut ErrorGraph,
     ) {
-        if reason == RelocationReason::Explicit {
+        if reason.fits_pages() {
             self.fit_pages_to_live();
         }
         if self.outdated.is_empty() {
@@ -365,11 +365,12 @@ impl ArenaReserver {
     }
 
     /// Carve pages sized to the largest allocation the arena still holds, when
-    /// they are smaller than the pages it carves now. The pages follow the
-    /// largest allocation served since the last explicit cleanup, not the
-    /// largest ever served: a peak such as an autotune or a long warm-up would
-    /// otherwise leave every later page at its size for as long as anything
-    /// stays alive, a cache or a graph's buffers.
+    /// they are smaller than the pages it carves now: before an explicit
+    /// cleanup's relocation, or a capture's. The pages follow the largest
+    /// allocation served since, not the largest ever served: a peak such as
+    /// an autotune or a long warm-up would otherwise leave every later page at
+    /// its size for as long as anything stays alive, a cache or a graph's
+    /// buffers, and a graph captured on such pages guards them for its life.
     ///
     /// The pool of the old size is outdated, emptied by the relocation this
     /// precedes and drained by the cleanup after it. An outdated pool whose
@@ -917,6 +918,30 @@ mod tests {
         );
 
         assert_eq!(arena.current_page_size, 11 * MIB);
+    }
+
+    /// A capture's relocation fits the pages too, so its graph guards pages
+    /// the size of what is alive rather than a past peak's.
+    #[test]
+    fn a_relocation_for_a_capture_fits_the_pages_to_what_is_alive() {
+        let mut storage = BookkeepingStorageAllocator { limit: u64::MAX };
+        let mut arena = arena(PageSizing::new(
+            2 * MIB,
+            &MemoryDeviceProperties::new(1024 * MIB, 32),
+        ));
+        drop(reserve(&mut arena, &mut storage, 100 * MIB).expect("the peak should grow a page"));
+        let kept = reserve(&mut arena, &mut storage, 10 * MIB).expect("the page should have room");
+        let peak_pool = kept.descriptor().location().pool;
+
+        arena.relocate(
+            &mut storage,
+            &mut LandingRelocationCopier,
+            RelocationReason::Capture,
+            &mut ErrorGraph::default(),
+        );
+
+        assert_eq!(arena.current_page_size, 11 * MIB);
+        assert_ne!(kept.descriptor().location().pool, peak_pool, "moved");
     }
 
     /// A relocation that finds nothing to move settles, and is not wanted

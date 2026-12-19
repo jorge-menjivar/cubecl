@@ -187,6 +187,14 @@ impl RelocationReason {
             RelocationReason::ArenaFull | RelocationReason::Capture => TargetRoom::MayAllocate,
         }
     }
+
+    /// Whether the relocation first sizes the pages to the largest
+    /// allocation still alive: an explicit cleanup, to give back what a past
+    /// peak grew, and a capture, whose graph guards the pages it touches for
+    /// its life, so they had better not be a past peak's.
+    pub fn fits_pages(self) -> bool {
+        matches!(self, RelocationReason::Explicit | RelocationReason::Capture)
+    }
 }
 
 impl MemoryPressure {
@@ -344,5 +352,9 @@ mod tests {
         assert_eq!(RelocationReason::MemoryPressure.room(), TargetRoom::Held);
         assert_eq!(RelocationReason::ArenaFull.room(), TargetRoom::MayAllocate);
         assert_eq!(RelocationReason::Capture.room(), TargetRoom::MayAllocate);
+        assert!(RelocationReason::Explicit.fits_pages());
+        assert!(RelocationReason::Capture.fits_pages());
+        assert!(!RelocationReason::MemoryPressure.fits_pages());
+        assert!(!RelocationReason::ArenaFull.fits_pages());
     }
 }
