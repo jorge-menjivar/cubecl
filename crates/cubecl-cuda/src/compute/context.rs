@@ -42,9 +42,10 @@ impl CudaContext {
     ///
     /// An environment switch drops every loaded kernel, so the new
     /// environment's PTX store is filled rather than bypassed. The modules
-    /// those kernels named stay resident: nothing calls `cuModuleUnload`, here
-    /// or anywhere else in this context, and unloading one a stream still has
-    /// queued work against would be unsound. A process that switches
+    /// those kernels named stay resident: unloading one a stream still has
+    /// queued work against would be unsound, and only
+    /// [`unload_raced_kernels`](Self::unload_raced_kernels) unloads modules,
+    /// after waiting for the device. A process that switches
     /// environments a handful of times at startup pays a bounded price; one
     /// that switches repeatedly grows its resident modules without bound — see
     /// [`cubecl_environment::environment::activate`].
@@ -112,6 +113,12 @@ impl CudaContext {
     /// Compiles every queued kernel now, rather than inside the next launch.
     pub fn compile_queued(&mut self, logger: &ServerLogger) {
         self.kernels.compile_queued(logger);
+    }
+
+    /// Unloads the kernels only autotune races launched, the candidates no
+    /// tune picked, waiting for the device first when there are any.
+    pub fn unload_raced_kernels(&mut self) {
+        self.kernels.unload_raced();
     }
 
     /// Queues `kernel` to be compiled with others, by the next kernel

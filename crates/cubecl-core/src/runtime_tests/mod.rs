@@ -45,6 +45,7 @@ pub mod peer;
 pub mod plane;
 pub mod profiling;
 pub mod properties;
+pub mod raced_kernels;
 pub mod read_lazy;
 pub mod register_spills;
 pub mod relocation;

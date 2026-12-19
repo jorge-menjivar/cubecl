@@ -218,6 +218,30 @@ impl<T: CompilationTarget> KernelLoader<T> {
         self.compile_queue(None, logger);
     }
 
+    /// Lets go of every kernel loaded for an autotune race alone that the
+    /// work never launched since: the candidates a tune measured and did not
+    /// pick. Each one holds device memory — a module, a pipeline — for as long
+    /// as it stays loaded, and a cold start's tunes load hundreds.
+    ///
+    /// The target [unloads](CompilationTarget::unload) them. A later launch
+    /// of one loads it again, from the compilation store when it keeps
+    /// artifacts, as it would any kernel not loaded. How many it let go.
+    pub fn unload_raced(&mut self) -> usize {
+        let raced = self
+            .loaded
+            .remove_where(|loaded| loaded.raced && !loaded.recorded);
+        let count = raced.len();
+        if count > 0 {
+            log::info!(
+                target: "cubecl::compilation",
+                "Unloading {count} kernels only autotune races launched"
+            );
+            self.target
+                .unload(raced.into_iter().map(|loaded| loaded.kernel).collect());
+        }
+        count
+    }
+
     /// Compiles the queue and `asked` together, keeping each kernel or why it
     /// failed.
     fn compile_queue(&mut self, asked: Option<Request<'_, VariantOf<T>>>, logger: &ServerLogger) {
@@ -295,6 +319,7 @@ impl<T: CompilationTarget> KernelLoader<T> {
                     kernel,
                     recorded: false,
                     spill: outcome.spill,
+                    raced: outcome.raced,
                 },
             ),
             Err(err) => {
@@ -458,6 +483,8 @@ struct JobOutcome<T: CompilationTarget> {
     /// What its compiler reported of its spills, where it spills and some
     /// launch may refuse it.
     spill: Option<SpillReport>,
+    /// Whether only autotune races asked for it.
+    raced: bool,
 }
 
 /// A kernel a [`KernelLoader`] holds loaded, whether the work launched it
@@ -470,6 +497,9 @@ struct LoadedKernel<L> {
     kernel: L,
     recorded: bool,
     spill: Option<SpillReport>,
+    /// Whether it was loaded for an autotune race alone: unless the work
+    /// launched it since, [`KernelLoader::unload_raced`] lets it go.
+    raced: bool,
 }
 
 /// The kernels a [`KernelLoader`] holds loaded — pipelines, modules — in front
@@ -531,6 +561,15 @@ impl<K: Eq + core::hash::Hash, V> CompilationCache<K, V> {
     fn insert(&mut self, key: K, value: V) {
         self.reset_if_switched();
         self.entries.insert(key, value);
+    }
+
+    /// Takes out every entry still valid that `unwanted` picks.
+    fn remove_where(&mut self, mut unwanted: impl FnMut(&V) -> bool) -> Vec<V> {
+        self.reset_if_switched();
+        self.entries
+            .extract_if(|_, value| unwanted(value))
+            .map(|(_, value)| value)
+            .collect()
     }
 
     /// Drops every entry when the environment switched since the last access,
@@ -954,6 +993,7 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
             result,
             stored,
             spill,
+            raced: self.purpose.is_race(),
         }
     }
 }
@@ -1995,6 +2035,8 @@ mod tests {
         storeless: bool,
         /// The number of the kernel the device refuses to load.
         rejecting: Option<u32>,
+        /// The kernels unloaded, in the order handed over.
+        unloaded: Vec<u32>,
     }
 
     /// The number of the kernel whose compiler reports [`SPILL`].
@@ -2154,5 +2196,62 @@ mod tests {
             }
             source.is_some()
         }
+
+        fn unload(&mut self, kernels: Vec<u32>) {
+            self.unloaded.extend(kernels);
+        }
+    }
+
+    /// The kernels only a race loaded and the work never launched are
+    /// unloaded, once; what the work launched stays, raced first or not.
+    #[test]
+    #[serial_test::serial(records)]
+    fn unloading_raced_kernels_keeps_what_the_work_launched() {
+        let mut loader = loader(1);
+        let logger = ServerLogger::default();
+        let launches = [
+            (0, LaunchPurpose::Race),
+            (1, LaunchPurpose::RaceWarmup),
+            (2, LaunchPurpose::Work),
+            (3, LaunchPurpose::Race),
+            (4, LaunchPurpose::Provisional),
+            (3, LaunchPurpose::Work),
+        ];
+        for (number, purpose) in launches {
+            IssuedLaunch::new(purpose)
+                .run(|| loader.load(&Numbered(number), &id(number), &logger))
+                .unwrap();
+        }
+
+        assert_eq!(loader.unload_raced(), 2);
+        let mut unloaded = loader.target.unloaded.clone();
+        unloaded.sort_unstable();
+        assert_eq!(unloaded, [0, 1]);
+        assert!(loader.get(&id(0)).is_none());
+        assert!(loader.get(&id(1)).is_none());
+        for kept in 2..5 {
+            assert!(loader.get(&id(kept)).is_some(), "kernel {kept}");
+        }
+        assert_eq!(loader.unload_raced(), 0);
+    }
+
+    /// A raced kernel unloaded loads again at its next launch, compiled again
+    /// when no store holds it.
+    #[test]
+    #[serial_test::serial(records)]
+    fn an_unloaded_raced_kernel_loads_again() {
+        let mut loader = loader(1);
+        let logger = ServerLogger::default();
+        IssuedLaunch::new(LaunchPurpose::Race)
+            .run(|| loader.load(&Numbered(0), &id(0), &logger))
+            .unwrap();
+        loader.unload_raced();
+
+        let loaded = IssuedLaunch::new(LaunchPurpose::Work)
+            .run(|| loader.load(&Numbered(0), &id(0), &logger));
+
+        assert_eq!(loaded.unwrap(), 0);
+        assert_eq!(loader.target.compiler.lowered(), 2);
+        assert_eq!(loader.unload_raced(), 0, "the work launched it");
     }
 }

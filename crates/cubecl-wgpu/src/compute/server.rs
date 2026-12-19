@@ -829,6 +829,9 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         stream.submit();
         stream.info_memory.clear_unpinned();
         self.scheduler.relocating(stream_id).reclaim()?;
+        // The pipelines of the candidates no tune picked hold device memory as
+        // well. wgpu keeps a pipeline alive while submitted work uses it.
+        self.pipelines.unload_raced();
         self.scheduler
             .get_or_insert(&stream_id)
             .complete_import_releases()

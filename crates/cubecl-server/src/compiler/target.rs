@@ -135,6 +135,15 @@ pub trait CompilationTarget {
         artifact: &ArtifactOf<Self>,
     ) -> Result<Self::Loaded, CompilationError>;
 
+    /// Lets go of `kernels`, loaded by [`load`](Self::load) and dropped by
+    /// the [`KernelLoader`](super::KernelLoader), which hands each over once
+    /// and never again. A backend whose loaded kernels are released when they
+    /// are dropped needs nothing more, the default; one whose driver keeps
+    /// them until told unloads them here, once nothing queued still runs them.
+    fn unload(&mut self, kernels: alloc::vec::Vec<Self::Loaded>) {
+        drop(kernels);
+    }
+
     /// Keeps a loaded `artifact` in the compilation store under `id` and, when
     /// given, under the `source` it was finalized from. Whether the store took
     /// it, as [`store_compiled`](super::store_compiled) answers: `false` with

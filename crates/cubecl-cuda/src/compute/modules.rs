@@ -124,6 +124,39 @@ impl CompilationTarget for CudaModules {
     fn store(&mut self, id: &ArtifactId<()>, artifact: CudaArtifact, source: Option<&str>) -> bool {
         self.ptx_store.keep(&id.kernel, artifact, source)
     }
+
+    /// Unloads the module of each kernel, once every stream of the context is
+    /// done: a queued launch of one would otherwise run unloaded code. A
+    /// context that fails to finish keeps them all loaded.
+    fn unload(&mut self, kernels: Vec<CudaCompiledKernel>) {
+        if kernels.is_empty() {
+            return;
+        }
+        // The server makes its context current before every call into its
+        // kernels, this one too.
+        if let Err(err) = cudarc::driver::result::ctx::synchronize() {
+            log::warn!(
+                "keeping {} kernels loaded: the device did not finish: {err}",
+                kernels.len()
+            );
+            return;
+        }
+        for kernel in kernels {
+            let mut module = core::ptr::null_mut();
+            // SAFETY: `kernel.func` is the one function of a module `load`
+            // loaded for it alone, which the loader hands over once, so nothing
+            // unloaded it and nothing launches it again; the device finished
+            // every launch of it above.
+            let unloaded = unsafe {
+                cudarc::driver::sys::cuFuncGetModule(&mut module, kernel.func)
+                    .result()
+                    .and_then(|()| cudarc::driver::result::module::unload(module))
+            };
+            if let Err(err) = unloaded {
+                log::warn!("unloading a kernel's module failed: {err}");
+            }
+        }
+    }
 }
 
 /// The namespace a backend's compiled artifacts live under.

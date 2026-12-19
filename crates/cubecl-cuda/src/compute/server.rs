@@ -474,8 +474,12 @@ impl Server for CudaServer {
     }
 
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        let mut command = self.command_no_inputs(stream_id)?;
-        command.memory_cleanup()
+        self.command_no_inputs(stream_id)?.memory_cleanup()?;
+        // The modules of the candidates no tune picked hold device memory as
+        // well. Past the cleanup, which refuses while a stream records, so the
+        // wait before unloading aborts no capture.
+        self.ctx.unload_raced_kernels();
+        Ok(())
     }
 
     fn memory_available(&mut self, _stream_id: StreamId) -> Option<u64> {
