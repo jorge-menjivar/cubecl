@@ -5,6 +5,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::compiler::{CudaBackend, CudaCompilationOptions, CudaCompiler, CudaRepresentation};
 use crate::compute::events::driver_error;
+use crate::compute::nvrtc;
 use crate::install::{cccl_include_path, include_path};
 use cubecl_core::{
     ir::{DeviceProperties, settings::DebugInfo},
@@ -22,9 +23,8 @@ use cubecl_server::kernel::{BufferIOAttr, CompiledKernel, CubeKernel, DebugInfor
 use cubecl_server::logging::ServerLogger;
 use cubecl_server::validation::{validate_cube_dim, validate_shared_memory, validate_units};
 use cudarc::driver::sys::{self, CUctx_st, CUjit_option, CUjitInputType, CUlinkState};
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{CStr, c_char, c_void};
 use std::mem::MaybeUninit;
-use std::str::FromStr;
 
 /// How much of the assembler's log a failed assembly reports.
 const ASSEMBLER_LOG_BYTES: usize = 16 * 1024;
@@ -358,101 +358,64 @@ impl CudaArtifactCompiler {
         }
     }
 
-    /// Compiles `source` to PTX with NVRTC.
+    /// Compiles `source` to PTX with NVRTC, in a worker process when there are workers.
     ///
     /// # Errors
     ///
     /// [`CompilationError::Generic`] carrying the compiler's own log, and the source that
     /// produced it, so a kernel the compiler refuses says why.
     fn compile_to_ptx(&self, source: &str) -> Result<Vec<c_char>, CompilationError> {
-        let arch = if self.arch.version >= 90 {
-            format!("--gpu-architecture=sm_{}a", self.arch)
-        } else {
-            format!("--gpu-architecture=sm_{}", self.arch)
+        let program = nvrtc::Program {
+            source,
+            options: nvrtc_options(source, self.arch.version, self.arch.version >= 90),
+            // On newer minor architectures (e.g. B300 sm_103a running on a CUDA 12.8 NVRTC that
+            // only knows sm_100a), NVRTC tries once more with the major architecture target.
+            fallback: (self.arch.version > 90 && !self.arch.version.is_multiple_of(10))
+                .then(|| nvrtc_options(source, (self.arch.version / 10) * 10, true)),
         };
-
-        let include_path = include_path();
-        let include_option = format!("--include-path={}", include_path.to_str().unwrap());
-        let cccl_include_path = cccl_include_path();
-        let cccl_include_option = format!("--include-path={}", cccl_include_path.to_str().unwrap());
-        let mut options = vec![arch.as_str(), include_option.as_str(), "-lineinfo"];
-        if cccl_include_path.exists() {
-            options.push(&cccl_include_option);
-        }
-        // NVRTC fuses multiply-adds by default, whatever the source's pragma says.
-        let contraction = source_forbids_contraction(source).then_some("--fmad=false");
-        options.extend(contraction);
-
-        // SAFETY: Calling NVRTC FFI to create, compile, and extract PTX from a program.
-        // The `CString` source is null-terminated and outlives the program. On compilation
-        // failure, the error log is retrieved and reported before returning.
-        unsafe {
-            // I'd like to set the name to the kernel name, but keep getting UTF-8 errors so let's
-            // leave it `None` for now
-            let c_source = CString::from_str(source).unwrap();
-            let program = cudarc::nvrtc::result::create_program(c_source.as_c_str(), None)
-                .map_err(|err| CompilationError::Generic {
-                    reason: format!("{err}"),
-                    backtrace: BackTrace::capture(),
-                })?;
-            if cudarc::nvrtc::result::compile_program(program, &options).is_err() {
-                // On newer minor architectures (e.g. B300 sm_103a running on a CUDA 12.8 NVRTC
-                // that only knows sm_100a), retry once with the major architecture target.
-                if self.arch.version > 90 && !self.arch.version.is_multiple_of(10) {
-                    let major_arch =
-                        format!("--gpu-architecture=sm_{}a", (self.arch.version / 10) * 10);
-                    let mut fallback_opts =
-                        vec![major_arch.as_str(), include_option.as_str(), "-lineinfo"];
-                    if cccl_include_path.exists() {
-                        fallback_opts.push(&cccl_include_option);
-                    }
-                    fallback_opts.extend(contraction);
-                    let fallback_prog =
-                        cudarc::nvrtc::result::create_program(c_source.as_c_str(), None).map_err(
-                            |err| CompilationError::Generic {
-                                reason: format!("{err}"),
-                                backtrace: BackTrace::capture(),
-                            },
-                        )?;
-                    if cudarc::nvrtc::result::compile_program(fallback_prog, &fallback_opts).is_ok()
-                    {
-                        let _ = cudarc::nvrtc::result::destroy_program(program);
-                        return cudarc::nvrtc::result::get_ptx(fallback_prog).map_err(|err| {
-                            CompilationError::Generic {
-                                reason: format!("{err}"),
-                                backtrace: BackTrace::capture(),
-                            }
-                        });
-                    }
-                    let _ = cudarc::nvrtc::result::destroy_program(fallback_prog);
-                }
-
-                let log_raw = cudarc::nvrtc::result::get_program_log(program).map_err(|err| {
-                    CompilationError::Generic {
-                        reason: format!("{err}"),
-                        backtrace: BackTrace::capture(),
-                    }
-                })?;
-
-                let log_ptr = log_raw.as_ptr();
-                let log = CStr::from_ptr(log_ptr).to_str().unwrap();
+        nvrtc::compile(&program).map_err(|failure| match failure {
+            nvrtc::Failure::Rejected(log) => {
                 let mut message = "[Compilation Error] ".to_string();
                 for line in log.split('\n') {
                     if !line.is_empty() {
                         message += format!("\n    {line}").as_str();
                     }
                 }
-                Err(CompilationError::Generic {
+                CompilationError::Generic {
                     reason: format!("{message}\n[Source]  \n{source}"),
                     backtrace: BackTrace::capture(),
-                })?;
-            };
-            cudarc::nvrtc::result::get_ptx(program).map_err(|err| CompilationError::Generic {
-                reason: format!("{err}"),
+                }
+            }
+            nvrtc::Failure::Call(reason) => CompilationError::Generic {
+                reason,
                 backtrace: BackTrace::capture(),
-            })
-        }
+            },
+        })
     }
+}
+
+/// The options NVRTC compiles `source` with for the architecture `arch`, with its
+/// architecture-specific features (`sm_90a`) when `specific`.
+fn nvrtc_options(source: &str, arch: u32, specific: bool) -> Vec<String> {
+    let suffix = if specific { "a" } else { "" };
+    let include_path = include_path();
+    let cccl_include_path = cccl_include_path();
+    let mut options = vec![
+        format!("--gpu-architecture=sm_{arch}{suffix}"),
+        format!("--include-path={}", include_path.to_str().unwrap()),
+        "-lineinfo".to_string(),
+    ];
+    if cccl_include_path.exists() {
+        options.push(format!(
+            "--include-path={}",
+            cccl_include_path.to_str().unwrap()
+        ));
+    }
+    // NVRTC fuses multiply-adds by default, whatever the source's pragma says.
+    if source_forbids_contraction(source) {
+        options.push("--fmad=false".to_string());
+    }
+    options
 }
 
 /// Which backend finalizes `lowered`: the one that compiled it, or, for a

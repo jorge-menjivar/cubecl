@@ -61,6 +61,16 @@ pub struct CompilationConfig {
     /// memory: a batch holds every queued kernel's artifacts until it ends.
     #[serde(default)]
     pub parallelism: Option<usize>,
+    /// How many worker processes compile kernels, for a runtime whose compiler compiles one
+    /// kernel at a time per process: CUDA's NVRTC holds a process-wide lock for most of each
+    /// compile, so the [`parallelism`](Self::parallelism) threads would mostly wait on each
+    /// other. Each worker is this executable started again, so it is used only where the
+    /// executable calls `cubecl::init_compiler_workers()` first thing in `main`; elsewhere, and
+    /// when a worker cannot be started, kernels compile in this process. `Some(0)` always compiles
+    /// in this process. `None` uses the parallelism, up to [`DEFAULT_COMPILER_PROCESSES`]. Set by
+    /// `CUBECL_COMPILER_PROCESSES`.
+    #[serde(default)]
+    pub compiler_processes: Option<usize>,
     /// Whether a kernel whose compiled code spills registers to scratch memory fails to compile
     /// with [`CompilationError::RegisterSpill`](crate::compiler::CompilationError::RegisterSpill)
     /// for every launch. An autotune then drops the candidate as it drops any that fails to
@@ -121,6 +131,7 @@ impl Default for CompilationConfig {
             #[cfg(feature = "std")]
             source_cache: Default::default(),
             parallelism: Default::default(),
+            compiler_processes: Default::default(),
             refuse_register_spills: Default::default(),
             refuse_register_spills_in_races: refuse_register_spills_in_races_by_default(),
         }
@@ -148,7 +159,20 @@ impl CompilationConfig {
 
         threads.max(1)
     }
+
+    /// How many worker processes compile at once: the configured count, or the
+    /// [`parallelism`](Self::parallelism) up to [`DEFAULT_COMPILER_PROCESSES`]. Zero compiles in
+    /// this process.
+    pub fn compiler_processes(&self) -> usize {
+        self.compiler_processes
+            .unwrap_or_else(|| self.parallelism().min(DEFAULT_COMPILER_PROCESSES))
+    }
 }
+
+/// The most worker processes compile at once unless configured otherwise. Past about this many,
+/// NVRTC's compiles no longer get faster on a desktop CPU, and each worker holds its own copy of
+/// the compiler's memory, about 150 MiB.
+pub const DEFAULT_COMPILER_PROCESSES: usize = 8;
 
 /// How far an f32 intermediate is allowed to travel before it is rounded back to f16.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -266,6 +290,35 @@ mod tests {
         };
 
         assert_eq!(config.parallelism(), 1);
+    }
+
+    #[test]
+    fn compiler_processes_are_bounded_by_default() {
+        let config = CompilationConfig {
+            parallelism: Some(64),
+            ..Default::default()
+        };
+
+        assert_eq!(config.compiler_processes(), DEFAULT_COMPILER_PROCESSES);
+    }
+
+    #[test]
+    fn compiler_processes_follow_a_lower_parallelism() {
+        let config = CompilationConfig {
+            parallelism: Some(3),
+            ..Default::default()
+        };
+
+        assert_eq!(config.compiler_processes(), 3);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn compiler_processes_can_be_turned_off() {
+        let config: crate::config::CubeClRuntimeConfig =
+            toml::from_str("[compilation]\ncompiler_processes = 0").unwrap();
+
+        assert_eq!(config.compilation.compiler_processes(), 0);
     }
 
     #[test]

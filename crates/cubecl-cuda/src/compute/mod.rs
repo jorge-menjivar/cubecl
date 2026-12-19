@@ -5,6 +5,7 @@ pub(crate) mod context;
 pub(crate) mod driver;
 pub(crate) mod events;
 pub(crate) mod modules;
+pub(crate) mod nvrtc;
 pub(crate) mod storage;
 pub(crate) mod stream;
 

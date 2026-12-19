@@ -8,6 +8,7 @@ mod device;
 mod runtime;
 
 pub use compiler::{CudaCompilationOptions, CudaCompiler, CudaRepresentation};
+pub use compute::nvrtc::init_compiler_workers;
 pub use device::*;
 pub use runtime::*;
 

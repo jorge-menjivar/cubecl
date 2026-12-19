@@ -116,6 +116,27 @@ directory, and the debug data points to it (see
 **Pass timing** (`time_passes`): log how long each compiler pass takes, at the `info` level. Use
 it to find where kernel compilation time goes.
 
+**Compiler processes** (`compiler_processes`, CUDA's C++ backend only): how many worker processes
+compile kernels. NVRTC holds a process-wide lock for most of each compile, so kernels compiled on
+threads of one process mostly wait on each other; in separate processes they compile at once, and
+a first run that compiles hundreds of kernels takes a fraction of the time. Each worker is the
+application's own executable, started again, so the application has to call
+`cubecl::init_compiler_workers()` first thing in `main`:
+
+```rust,ignore
+fn main() {
+    // Returns at once, unless this process is a compiler worker CubeCL started: then it serves
+    // and exits here.
+    cubecl::init_compiler_workers();
+    // ...
+}
+```
+
+Without that call, and wherever a worker fails to start, kernels compile in the application's
+process as before. Unset, it is the number of CPUs the process may use, up to 8; `0` turns the
+workers off. A worker holds no GPU context, exits when the application does, and exits after a
+minute without work. Only Unix systems start workers.
+
 **Register spills** (`refuse_register_spills`, default `false`): a kernel whose compiled code
 spills registers to scratch memory fails to compile with a register spill error, for every launch.
 An autotune drops such a candidate, as it drops any candidate that fails to compile. A plain launch
@@ -255,6 +276,8 @@ CubeCL supports several environment variables to override configuration at runti
   - `"auto"`, `"op-line"`, `"non-semantic"`
 - `CUBECL_TIME_PASSES`: Sets `compilation.time_passes`.
   - `"1"`/`"true"`/`"on"`, `"0"`/`"false"`/`"off"`
+- `CUBECL_COMPILER_PROCESSES`: Sets `compilation.compiler_processes`.
+  - a number; `"0"` compiles in the application's process
 - `CUBECL_REFUSE_REGISTER_SPILLS`: Sets `compilation.refuse_register_spills`.
   - `"1"`/`"true"`/`"on"`, `"0"`/`"false"`/`"off"`
 - `CUBECL_REFUSE_REGISTER_SPILLS_IN_RACES`: Sets `compilation.refuse_register_spills_in_races`.
