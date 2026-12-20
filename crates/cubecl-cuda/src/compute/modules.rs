@@ -12,7 +12,6 @@ use cubecl_server::compiler::{
 };
 use cubecl_server::kernel::BufferIOAttr;
 use cudarc::driver::sys::{CUfunc_st, CUfunction_attribute, CUlimit};
-use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char};
 use std::sync::Arc;
 
@@ -25,8 +24,6 @@ pub(crate) struct CudaModules {
     /// already compiled skips NVRTC. The LLVM backend emits PTX directly, so
     /// there is no source to keep it by.
     ptx_store: ArtifactStore<CudaArtifact>,
-    /// How many loaded kernels need each amount of local memory per thread.
-    local_bytes: BTreeMap<usize, usize>,
     /// The context's stack limit before any kernel loaded, which a cleanup
     /// never goes under.
     initial_stack_bytes: Option<usize>,
@@ -67,43 +64,43 @@ impl CudaModules {
                 fingerprint,
             ),
             compiler,
-            local_bytes: BTreeMap::new(),
             initial_stack_bytes: None,
         }
     }
 
-    /// Lowers the context's stack limit to what the kernels still loaded
-    /// need, once a cleanup unloaded some.
+    /// Lowers the context's stack limit to `needed` bytes a thread, never
+    /// under the context's own, when it is higher.
     ///
     /// The driver raises the limit, and with it the local memory it reserves
     /// for every thread the device can hold, when it launches a kernel that
     /// needs more, and never lowers it. An autotune candidate that spills a
-    /// few KiB a thread so holds most of a GiB for the process's life, long
-    /// after its module was unloaded. A later launch that needs more raises
-    /// the limit again.
-    fn fit_stack_to_loaded(&self) {
+    /// few KiB a thread so holds most of a GiB for the process's life. A
+    /// later launch that needs more raises the limit again.
+    fn lower_stack_to(&self, needed: usize) {
         let Some(initial) = self.initial_stack_bytes else {
             return;
         };
-        let needed = self
-            .local_bytes
-            .last_key_value()
-            .map_or(initial, |(&bytes, _)| bytes.max(initial));
+        let needed = needed.max(initial);
         let Ok(current) = stack_limit() else {
             return;
         };
         if current <= needed {
             return;
         }
+        // The driver resizes the reservation with nothing running.
+        if let Err(err) = cudarc::driver::result::ctx::synchronize() {
+            log::warn!("keeping the stack limit: the device did not finish: {err}");
+            return;
+        }
         // SAFETY: the server's context is current, and the device finished
-        // its work before the unload this follows.
+        // its work above.
         match unsafe { cudarc::driver::sys::cuCtxSetLimit(CUlimit::CU_LIMIT_STACK_SIZE, needed) }
             .result()
         {
             Ok(()) => log::info!(
                 target: "cubecl::compilation",
                 "Lowering the stack limit from {current} to {needed} bytes a thread, what the \
-                 loaded kernels need"
+                 kernels the work launched need"
             ),
             Err(err) => log::warn!("lowering the stack limit to {needed} bytes failed: {err}"),
         }
@@ -186,7 +183,6 @@ impl CompilationTarget for CudaModules {
         }
         .result()
         .map_or(0, |()| usize::try_from(local_bytes).unwrap_or(0));
-        *self.local_bytes.entry(local_bytes).or_default() += 1;
 
         Ok(CudaCompiledKernel {
             cube_dim: id.kernel.cube_dim().into(),
@@ -203,8 +199,7 @@ impl CompilationTarget for CudaModules {
 
     /// Unloads the module of each kernel, once every stream of the context is
     /// done: a queued launch of one would otherwise run unloaded code. A
-    /// context that fails to finish keeps them all loaded. Then lowers the
-    /// stack limit to what the kernels still loaded need.
+    /// context that fails to finish keeps them all loaded.
     fn unload(&mut self, kernels: Vec<CudaCompiledKernel>) {
         if kernels.is_empty() {
             return;
@@ -232,14 +227,13 @@ impl CompilationTarget for CudaModules {
             if let Err(err) = unloaded {
                 log::warn!("unloading a kernel's module failed: {err}");
             }
-            if let Some(count) = self.local_bytes.get_mut(&kernel.local_bytes) {
-                *count -= 1;
-                if *count == 0 {
-                    self.local_bytes.remove(&kernel.local_bytes);
-                }
-            }
         }
-        self.fit_stack_to_loaded();
+    }
+
+    /// Lowers the stack limit to what the kernels the work launched need: a
+    /// race's candidate that spilled raised it for every later launch.
+    fn settle(&mut self, work: &mut dyn Iterator<Item = &CudaCompiledKernel>) {
+        self.lower_stack_to(work.map(|kernel| kernel.local_bytes).max().unwrap_or(0));
     }
 }
 

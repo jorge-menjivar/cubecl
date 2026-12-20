@@ -246,6 +246,14 @@ impl<T: CompilationTarget> KernelLoader<T> {
             self.target
                 .unload(raced.into_iter().map(|loaded| loaded.kernel).collect());
         }
+        self.target.settle(
+            &mut self
+                .loaded
+                .entries
+                .values()
+                .filter(|loaded| loaded.recorded)
+                .map(|loaded| &loaded.kernel),
+        );
         count
     }
 
@@ -2049,6 +2057,8 @@ mod tests {
         rejecting: Option<u32>,
         /// The kernels unloaded, in the order handed over.
         unloaded: Vec<u32>,
+        /// The kernels the last settle was handed.
+        settled: Vec<u32>,
     }
 
     /// The number of the kernel whose compiler reports [`SPILL`].
@@ -2212,6 +2222,34 @@ mod tests {
         fn unload(&mut self, kernels: Vec<u32>) {
             self.unloaded.extend(kernels);
         }
+
+        fn settle(&mut self, work: &mut dyn Iterator<Item = &u32>) {
+            self.settled = work.copied().collect();
+        }
+    }
+
+    /// Every cleanup hands the target the kernels the work launched, raced
+    /// first or not, whatever it unloads.
+    #[test]
+    #[serial_test::serial(records)]
+    fn a_cleanup_settles_the_target_on_what_the_work_launched() {
+        let mut loader = loader(1);
+        let logger = ServerLogger::default();
+        for (number, purpose) in [
+            (0, LaunchPurpose::Race),
+            (1, LaunchPurpose::Work),
+            (2, LaunchPurpose::Race),
+            (2, LaunchPurpose::Provisional),
+        ] {
+            IssuedLaunch::new(purpose)
+                .run(|| loader.load(&Numbered(number), &id(number), &logger))
+                .unwrap();
+        }
+
+        assert_eq!(loader.unload_raced(), 0);
+        let mut settled = loader.target.settled.clone();
+        settled.sort_unstable();
+        assert_eq!(settled, [1, 2], "the race's kernel is still loaded");
     }
 
     /// The kernels only a race loaded and the work never launched are

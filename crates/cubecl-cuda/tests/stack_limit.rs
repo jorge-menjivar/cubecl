@@ -1,8 +1,8 @@
 //! The driver raises a context's stack limit for a kernel that needs more
 //! local memory a thread, and reserves that much for every thread the device
-//! can hold. A cleanup that unloads such a kernel, launched by an autotune
-//! race alone, lowers the limit again; one the work launched keeps it. A
-//! binary of its own: the limit is the whole process's.
+//! can hold. A cleanup lowers it again to what the kernels the work launched
+//! need: one an autotune race alone launched gives it back, one the work
+//! launched keeps it. A binary of its own: the limit is the whole process's.
 
 use cubecl_core as cubecl;
 use cubecl_core::prelude::*;
@@ -116,8 +116,7 @@ fn a_cleanup_lowers_the_stack_limit_a_raced_kernel_raised() {
         "the race's launch raised it: {initial} -> {raised}"
     );
 
-    // The second cleanup finds the race's kernel idle and unloads it.
-    client.memory_cleanup().expect("no stream records a graph");
+    // The first cleanup lowers it, the race's kernel still loaded.
     client.memory_cleanup().expect("no stream records a graph");
     assert_eq!(stack_limit(), initial, "the cleanup lowered it");
 

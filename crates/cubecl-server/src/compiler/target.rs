@@ -144,6 +144,16 @@ pub trait CompilationTarget {
         drop(kernels);
     }
 
+    /// Gives back what the device holds for kernels only races launched, at
+    /// every cleanup, after the [unload](Self::unload) of those idle since the
+    /// last one: `work` is every kernel still loaded that the work launched.
+    /// A backend whose driver sizes something to the largest kernel it ever
+    /// ran sizes it to these; a later launch of another grows it again.
+    /// Nothing by default.
+    fn settle(&mut self, work: &mut dyn Iterator<Item = &Self::Loaded>) {
+        let _ = work;
+    }
+
     /// Keeps a loaded `artifact` in the compilation store under `id` and, when
     /// given, under the `source` it was finalized from. Whether the store took
     /// it, as [`store_compiled`](super::store_compiled) answers: `false` with
