@@ -151,9 +151,12 @@ impl CompilationTarget for CudaModules {
     ) -> Result<CudaCompiledKernel, CompilationError> {
         dump_ptx(&id.kernel, &artifact.entrypoint_name, &artifact.ptx);
         // No kernel launched before the first one loaded, so the limit is
-        // still the context's own.
+        // still the context's own, and lowered to the configured floor from
+        // the start: the first load's tunes and kernels run under it, and a
+        // launch that needs more raises it.
         if self.initial_stack_bytes.is_none() {
             self.initial_stack_bytes = stack_limit().ok();
+            self.lower_stack_to(0);
         }
 
         let func_name = CString::new(artifact.entrypoint_name.clone()).unwrap();
