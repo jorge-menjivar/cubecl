@@ -31,6 +31,11 @@ pub fn override_from_env(config: CubeClRuntimeConfig) -> CubeClRuntimeConfig {
     );
     config.autotune.bench.adaptive =
         env_bool("CUBECL_AUTOTUNE_BENCH_ADAPTIVE").unwrap_or(config.autotune.bench.adaptive);
+    config.autotune.max_cold_read_bytes =
+        env_parsed("CUBECL_AUTOTUNE_COLD_READ_MAX_BYTES", |value| {
+            value.parse().ok()
+        })
+        .or(config.autotune.max_cold_read_bytes);
 
     config.compilation.f16_evaluation =
         env_variant("CUBECL_CPU_F16_EVAL").or(config.compilation.f16_evaluation);

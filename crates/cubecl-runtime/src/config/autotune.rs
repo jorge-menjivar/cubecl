@@ -52,6 +52,17 @@ pub struct AutotuneConfig {
     /// Sampling budget and elimination thresholds used while benchmarking candidates.
     #[serde(default)]
     pub bench: BenchConfig,
+
+    /// The most bytes of scratch a cold read before a measured sample reads, when set.
+    ///
+    /// A tuner that reads past the device's last-level cache before each sample, so that a
+    /// problem the cache would hold is not timed from it, sizes that read from the cache the
+    /// runtime reports, and from the largest cache of its class where it reports none. The
+    /// scratch is an allocation of that size, which a memory pool keeps: an application that
+    /// must stay within a memory budget bounds it here, at the cost of reading less than a
+    /// cache larger than the bound holds. `None`, the default, leaves the read as sized.
+    #[serde(default)]
+    pub max_cold_read_bytes: Option<u64>,
 }
 
 /// Controls how many samples autotune collects per candidate and when candidates are dropped.
