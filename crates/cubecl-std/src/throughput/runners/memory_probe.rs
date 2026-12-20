@@ -1,6 +1,8 @@
 use cubecl::prelude::*;
 use cubecl_core::{self as cubecl, ir::ElemType};
+use cubecl_environment::config::RuntimeConfig;
 use cubecl_runtime::{
+    config::CubeClRuntimeConfig,
     server::Handle,
     throughput::{DEFAULT_WORKING_SET_BYTES, MemoryAccess, MemorySpec, ThroughputError},
 };
@@ -19,11 +21,31 @@ pub(crate) fn window_cap(max_alloc: u64) -> u64 {
     (DEFAULT_WORKING_SET_BYTES.min(max_alloc / POOL_WINDOWS as u64)).max(1)
 }
 
+/// The most bytes one buffer of a probe of `access` takes on a device that allocates at most
+/// `max_alloc` at once: all of it, or its share of `budget`, the most device memory a probe may
+/// hold, its buffers together, when one is set.
+pub(crate) fn buffer_cap(max_alloc: u64, access: MemoryAccess, budget: Option<u64>) -> u64 {
+    budget.map_or(max_alloc, |budget| {
+        max_alloc.min(budget / access.buffer_count())
+    })
+}
+
+/// The budget the configuration sets a probe's buffers
+/// ([`ThroughputConfig::max_probe_bytes`](cubecl_runtime::config::throughput::ThroughputConfig)).
+pub(crate) fn probe_budget() -> Option<u64> {
+    CubeClRuntimeConfig::get().throughput.max_probe_bytes
+}
+
 /// The largest working set `access` is probed at on a device that allocates at most
-/// `max_alloc` at once: the largest window one buffer holds, times the buffers the access
-/// touches.
+/// `max_alloc` at once, within the configured budget: the largest window one buffer holds,
+/// times the buffers the access touches.
 pub(crate) fn working_set_cap(max_alloc: u64, access: MemoryAccess) -> u64 {
-    window_cap(max_alloc) * access.buffer_count()
+    working_set_cap_within(max_alloc, access, probe_budget())
+}
+
+/// [`working_set_cap`] within `budget`.
+fn working_set_cap_within(max_alloc: u64, access: MemoryAccess, budget: Option<u64>) -> u64 {
+    window_cap(buffer_cap(max_alloc, access, budget)) * access.buffer_count()
 }
 
 /// The buffer geometry and launch shape a memory probe uses to move a working
@@ -101,8 +123,13 @@ impl MemoryProbe {
     /// limit.
     pub fn new(client: &Client, config: LaunchConfig, line_bytes: usize, spec: MemorySpec) -> Self {
         let blocked = config.plane_size == 1;
+        let max_alloc = buffer_cap(
+            client.properties().memory.max_page_size,
+            spec.access,
+            probe_budget(),
+        );
         let shape = DeviceShape {
-            max_alloc: client.properties().memory.max_page_size as usize,
+            max_alloc: max_alloc as usize,
             cube_dim: config.cube_dim.num_elems() as usize,
             cube_count: if blocked { 1 } else { config.cube_count },
         };
@@ -287,6 +314,47 @@ mod tests {
             assert!(probe.window_lines < probe.pool_lines, "at {bytes} bytes");
             assert_eq!(probe.buffer_bytes, 1024 * MB, "at {bytes} bytes");
         }
+    }
+
+    /// A budget shares itself between the buffers of a probe: a copy's two take half each,
+    /// pool and window included, and the sweep stops at the working set they hold.
+    #[test]
+    fn a_budget_bounds_every_buffer_of_a_probe() {
+        let budget = Some(256 * MB as u64);
+        let max_alloc = 4096 * MB as u64;
+        for access in [MemoryAccess::Read, MemoryAccess::Write, MemoryAccess::Copy] {
+            let buffer = buffer_cap(max_alloc, access, budget);
+            assert_eq!(
+                buffer * access.buffer_count(),
+                256 * MB as u64,
+                "{access:?}"
+            );
+            let shape = DeviceShape {
+                max_alloc: buffer as usize,
+                ..DEVICE
+            };
+            let top = working_set_cap_within(max_alloc, access, budget);
+            let probe = MemoryProbe::sized(shape, 16, MemorySpec::new(access, top), false);
+            assert!(probe.buffer_bytes as u64 <= buffer, "{access:?}");
+            assert!(probe.window_lines < probe.pool_lines, "{access:?}");
+            assert_eq!(top, buffer / 2 * access.buffer_count(), "{access:?}");
+        }
+    }
+
+    /// Without a budget, and with one larger than the device allocates, the device's largest
+    /// allocation is the cap.
+    #[test]
+    fn no_budget_leaves_the_largest_allocation() {
+        let max_alloc = 1024 * MB as u64;
+        assert_eq!(buffer_cap(max_alloc, MemoryAccess::Copy, None), max_alloc);
+        assert_eq!(
+            buffer_cap(max_alloc, MemoryAccess::Copy, Some(8 * max_alloc)),
+            max_alloc
+        );
+        assert_eq!(
+            working_set_cap_within(max_alloc, MemoryAccess::Copy, None),
+            1024 * MB as u64
+        );
     }
 
     #[test]

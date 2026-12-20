@@ -57,6 +57,10 @@ pub fn override_from_env(config: CubeClRuntimeConfig) -> CubeClRuntimeConfig {
         env_bool("CUBECL_THROUGHPUT_PROBE"),
         config.throughput.disable_probes,
     );
+    config.throughput.max_probe_bytes = env_parsed("CUBECL_THROUGHPUT_PROBE_MAX_BYTES", |value| {
+        value.parse().ok()
+    })
+    .or(config.throughput.max_probe_bytes);
 
     config.environment.name =
         std::env::var("CUBECL_ENVIRONMENT").unwrap_or(config.environment.name);

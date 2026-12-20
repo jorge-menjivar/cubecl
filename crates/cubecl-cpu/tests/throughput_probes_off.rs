@@ -12,6 +12,7 @@ fn with_probes_off_no_probe_runs() {
         throughput: ThroughputConfig {
             disable_cache: true,
             disable_probes: true,
+            ..Default::default()
         },
         ..Default::default()
     });
