@@ -92,6 +92,17 @@ pub struct CompilationConfig {
     /// tunes apart: a winner that spills is measured like any other.
     #[serde(default = "refuse_register_spills_in_races_by_default")]
     pub refuse_register_spills_in_races: bool,
+    /// The least stack a thread keeps when a cleanup lowers the stack limit to what the loaded
+    /// kernels need, on CUDA, when set.
+    ///
+    /// The driver reserves the limit for every thread the device can hold, a kilobyte a thread
+    /// by default, which is over 100 MiB on a large GPU, and raises it at the launch of a kernel
+    /// that needs more. A cleanup lowers it again to what the kernels still loaded need, and never
+    /// under the context's own limit unless this says so: an application on a memory budget whose
+    /// kernels need no stack sets it lower, and a launch that needs more raises it again. Set by
+    /// `CUBECL_MIN_STACK_BYTES`.
+    #[serde(default)]
+    pub min_stack_bytes: Option<u64>,
 }
 
 /// Races refuse a spilling candidate's warmup unless told otherwise: enough to measure the
@@ -123,6 +134,7 @@ impl Default for CompilationConfig {
             parallelism: Default::default(),
             refuse_register_spills: Default::default(),
             refuse_register_spills_in_races: refuse_register_spills_in_races_by_default(),
+            min_stack_bytes: Default::default(),
         }
     }
 }

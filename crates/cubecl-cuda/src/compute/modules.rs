@@ -10,6 +10,7 @@ use cubecl_llvm::nvptx::ptx_version::PtxVersion;
 use cubecl_server::compiler::{
     ArtifactId, ArtifactRoot, ArtifactStore, CompilationError, CompilationTarget, StoreNames,
 };
+use cubecl_server::config::{CubeClRuntimeConfig, RuntimeConfig};
 use cubecl_server::kernel::BufferIOAttr;
 use cudarc::driver::sys::{CUfunc_st, CUfunction_attribute, CUlimit};
 use std::ffi::{CStr, CString, c_char};
@@ -25,7 +26,7 @@ pub(crate) struct CudaModules {
     /// there is no source to keep it by.
     ptx_store: ArtifactStore<CudaArtifact>,
     /// The context's stack limit before any kernel loaded, which a cleanup
-    /// never goes under.
+    /// never goes under unless `compilation.min_stack_bytes` says so.
     initial_stack_bytes: Option<usize>,
 }
 
@@ -68,8 +69,9 @@ impl CudaModules {
         }
     }
 
-    /// Lowers the context's stack limit to `needed` bytes a thread, never
-    /// under the context's own, when it is higher.
+    /// Lowers the context's stack limit to `needed` bytes a thread, when it
+    /// is higher: never under the context's own, or under the configured
+    /// `compilation.min_stack_bytes` where one is.
     ///
     /// The driver raises the limit, and with it the local memory it reserves
     /// for every thread the device can hold, when it launches a kernel that
@@ -80,7 +82,13 @@ impl CudaModules {
         let Some(initial) = self.initial_stack_bytes else {
             return;
         };
-        let needed = needed.max(initial);
+        let floor = CubeClRuntimeConfig::get()
+            .compilation
+            .min_stack_bytes
+            .map_or(initial, |bytes| {
+                usize::try_from(bytes).unwrap_or(usize::MAX)
+            });
+        let needed = needed.max(floor);
         let Ok(current) = stack_limit() else {
             return;
         };

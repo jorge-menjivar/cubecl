@@ -53,6 +53,9 @@ pub fn override_from_env(config: CubeClRuntimeConfig) -> CubeClRuntimeConfig {
         env_variant("CUBECL_SPIRV_DEBUG_FORMAT").unwrap_or(config.compilation.spirv_debug_format);
     config.compilation.source_cache =
         env_path("CUBECL_SOURCE_CACHE").or(config.compilation.source_cache);
+    config.compilation.min_stack_bytes =
+        env_parsed("CUBECL_MIN_STACK_BYTES", |value| value.parse().ok())
+            .or(config.compilation.min_stack_bytes);
     config.compilation.refuse_register_spills = env_bool("CUBECL_REFUSE_REGISTER_SPILLS")
         .unwrap_or(config.compilation.refuse_register_spills);
     config.compilation.refuse_register_spills_in_races =
