@@ -11,7 +11,8 @@ use cubecl_server::compiler::{
     ArtifactId, ArtifactRoot, ArtifactStore, CompilationError, CompilationTarget, StoreNames,
 };
 use cubecl_server::kernel::BufferIOAttr;
-use cudarc::driver::sys::CUfunc_st;
+use cudarc::driver::sys::{CUfunc_st, CUfunction_attribute, CUlimit};
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char};
 use std::sync::Arc;
 
@@ -24,6 +25,11 @@ pub(crate) struct CudaModules {
     /// already compiled skips NVRTC. The LLVM backend emits PTX directly, so
     /// there is no source to keep it by.
     ptx_store: ArtifactStore<CudaArtifact>,
+    /// How many loaded kernels need each amount of local memory per thread.
+    local_bytes: BTreeMap<usize, usize>,
+    /// The context's stack limit before any kernel loaded, which a cleanup
+    /// never goes under.
+    initial_stack_bytes: Option<usize>,
 }
 
 /// A loaded CUDA function and what launching it needs.
@@ -38,6 +44,9 @@ pub struct CudaCompiledKernel {
     /// the answer existed, which the launch path reads as every buffer both
     /// read and written.
     pub io: Option<Arc<[BufferIOAttr]>>,
+    /// The local memory each thread of it needs, which the driver reserves
+    /// for every thread the device can hold once it launches.
+    pub local_bytes: usize,
 }
 
 impl CudaModules {
@@ -58,8 +67,56 @@ impl CudaModules {
                 fingerprint,
             ),
             compiler,
+            local_bytes: BTreeMap::new(),
+            initial_stack_bytes: None,
         }
     }
+
+    /// Lowers the context's stack limit to what the kernels still loaded
+    /// need, once a cleanup unloaded some.
+    ///
+    /// The driver raises the limit, and with it the local memory it reserves
+    /// for every thread the device can hold, when it launches a kernel that
+    /// needs more, and never lowers it. An autotune candidate that spills a
+    /// few KiB a thread so holds most of a GiB for the process's life, long
+    /// after its module was unloaded. A later launch that needs more raises
+    /// the limit again.
+    fn fit_stack_to_loaded(&self) {
+        let Some(initial) = self.initial_stack_bytes else {
+            return;
+        };
+        let needed = self
+            .local_bytes
+            .last_key_value()
+            .map_or(initial, |(&bytes, _)| bytes.max(initial));
+        let Ok(current) = stack_limit() else {
+            return;
+        };
+        if current <= needed {
+            return;
+        }
+        // SAFETY: the server's context is current, and the device finished
+        // its work before the unload this follows.
+        match unsafe { cudarc::driver::sys::cuCtxSetLimit(CUlimit::CU_LIMIT_STACK_SIZE, needed) }
+            .result()
+        {
+            Ok(()) => log::info!(
+                target: "cubecl::compilation",
+                "Lowering the stack limit from {current} to {needed} bytes a thread, what the \
+                 loaded kernels need"
+            ),
+            Err(err) => log::warn!("lowering the stack limit to {needed} bytes failed: {err}"),
+        }
+    }
+}
+
+/// The context's stack limit, in bytes a thread.
+fn stack_limit() -> Result<usize, cudarc::driver::DriverError> {
+    let mut bytes = 0usize;
+    // SAFETY: the server's context is current, and `bytes` outlives the call.
+    unsafe { cudarc::driver::sys::cuCtxGetLimit(&mut bytes, CUlimit::CU_LIMIT_STACK_SIZE) }
+        .result()
+        .map(|()| bytes)
 }
 
 impl CompilationTarget for CudaModules {
@@ -88,6 +145,11 @@ impl CompilationTarget for CudaModules {
         artifact: &CudaArtifact,
     ) -> Result<CudaCompiledKernel, CompilationError> {
         dump_ptx(&id.kernel, &artifact.entrypoint_name, &artifact.ptx);
+        // No kernel launched before the first one loaded, so the limit is
+        // still the context's own.
+        if self.initial_stack_bytes.is_none() {
+            self.initial_stack_bytes = stack_limit().ok();
+        }
 
         let func_name = CString::new(artifact.entrypoint_name.clone()).unwrap();
         let line_info = id.kernel.debug_info() != DebugInfo::None;
@@ -112,12 +174,26 @@ impl CompilationTarget for CudaModules {
                 reason: format!("Unable to fetch the function from the module: {err:?}"),
                 backtrace: BackTrace::capture(),
             })?;
+        let mut local_bytes = 0i32;
+        // SAFETY: `func` is a function of the module just loaded, and
+        // `local_bytes` outlives the call.
+        let local_bytes = unsafe {
+            cudarc::driver::sys::cuFuncGetAttribute(
+                &mut local_bytes,
+                CUfunction_attribute::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES,
+                func,
+            )
+        }
+        .result()
+        .map_or(0, |()| usize::try_from(local_bytes).unwrap_or(0));
+        *self.local_bytes.entry(local_bytes).or_default() += 1;
 
         Ok(CudaCompiledKernel {
             cube_dim: id.kernel.cube_dim().into(),
             shared_mem_bytes: artifact.shared_mem_bytes,
             func,
             io: artifact.io.clone().map(Arc::from),
+            local_bytes,
         })
     }
 
@@ -127,7 +203,8 @@ impl CompilationTarget for CudaModules {
 
     /// Unloads the module of each kernel, once every stream of the context is
     /// done: a queued launch of one would otherwise run unloaded code. A
-    /// context that fails to finish keeps them all loaded.
+    /// context that fails to finish keeps them all loaded. Then lowers the
+    /// stack limit to what the kernels still loaded need.
     fn unload(&mut self, kernels: Vec<CudaCompiledKernel>) {
         if kernels.is_empty() {
             return;
@@ -155,7 +232,14 @@ impl CompilationTarget for CudaModules {
             if let Err(err) = unloaded {
                 log::warn!("unloading a kernel's module failed: {err}");
             }
+            if let Some(count) = self.local_bytes.get_mut(&kernel.local_bytes) {
+                *count -= 1;
+                if *count == 0 {
+                    self.local_bytes.remove(&kernel.local_bytes);
+                }
+            }
         }
+        self.fit_stack_to_loaded();
     }
 }
 
