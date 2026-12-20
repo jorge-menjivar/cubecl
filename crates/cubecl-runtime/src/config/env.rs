@@ -36,6 +36,11 @@ pub fn override_from_env(config: CubeClRuntimeConfig) -> CubeClRuntimeConfig {
             value.parse().ok()
         })
         .or(config.autotune.max_cold_read_bytes);
+    config.autotune.max_workspace_bytes =
+        env_parsed("CUBECL_AUTOTUNE_WORKSPACE_MAX_BYTES", |value| {
+            value.parse().ok()
+        })
+        .or(config.autotune.max_workspace_bytes);
 
     config.compilation.f16_evaluation =
         env_variant("CUBECL_CPU_F16_EVAL").or(config.compilation.f16_evaluation);

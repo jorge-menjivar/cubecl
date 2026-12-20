@@ -63,6 +63,16 @@ pub struct AutotuneConfig {
     /// cache larger than the bound holds. `None`, the default, leaves the read as sized.
     #[serde(default)]
     pub max_cold_read_bytes: Option<u64>,
+
+    /// The most bytes of workspace a raced candidate may ask for, when set.
+    ///
+    /// Some kernels take a workspace on top of their inputs and outputs, such as the partial
+    /// results of an attention split along its keys, and a tune that races them holds one
+    /// covering every candidate. The more ways a candidate splits the work, the larger its
+    /// workspace: an application that must stay within a memory budget bounds it here, and a
+    /// candidate asking for more is not raced. `None`, the default, races every candidate.
+    #[serde(default)]
+    pub max_workspace_bytes: Option<u64>,
 }
 
 /// Controls how many samples autotune collects per candidate and when candidates are dropped.
