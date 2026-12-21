@@ -21,7 +21,10 @@ pub fn build_kernel(client: &cubecl_runtime::client::Client) -> crate::throughpu
     let cube_units = UNITS.min(client.properties().hardware.max_units_per_cube);
     let units = (cube_units * CUBES) as usize;
     let float = core::mem::size_of::<f32>();
-    let output = client.empty(units * VECTOR * float);
+    // Outside every pool, as a memory probe's buffers are (see
+    // [`reserve`](super::memory_probe::reserve)): an output of tens of megabytes, held in a pool,
+    // would set the size of every page an adaptive memory carves after it.
+    let output = client.memory_dedicated_allocation((), |()| client.empty(units * VECTOR * float));
     let sample = alloc::boxed::Box::new(move |iterations: usize| {
         let start = cubecl_common::profile::Instant::now();
         let profiled = client.profile(
