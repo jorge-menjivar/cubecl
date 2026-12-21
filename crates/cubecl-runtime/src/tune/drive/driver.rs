@@ -111,6 +111,7 @@ where
                 short_circuit_limit: self.short_circuit_limit,
                 track_steps: self.track_steps,
                 compile_parallelism_count: config.compilation.parallelism(),
+                max_raced_spill_bytes: config.compilation.max_raced_spill_bytes,
             },
             self.evictor.take(),
             self.stage_enterer.take(),

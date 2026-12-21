@@ -103,7 +103,7 @@ pub struct CompilationConfig {
     #[serde(default = "refuse_register_spills_in_races_by_default")]
     pub refuse_register_spills_in_races: bool,
     /// The least stack a thread keeps when a cleanup lowers the stack limit to what the loaded
-    /// kernels need, on CUDA, when set.
+    /// kernels need, on CUDA, when set, and the limit from the first kernel's load on.
     ///
     /// The driver reserves the limit for every thread the device can hold, a kilobyte a thread
     /// by default, which is over 100 MiB on a large GPU, and raises it at the launch of a kernel
@@ -113,6 +113,19 @@ pub struct CompilationConfig {
     /// `CUBECL_MIN_STACK_BYTES`.
     #[serde(default)]
     pub min_stack_bytes: Option<u64>,
+    /// The most scratch memory a thread of a race's candidate may reserve and still be measured
+    /// once [`refuse_register_spills_in_races`](Self::refuse_register_spills_in_races) refused
+    /// its warmup for spilling, when set: a candidate past it is out of the race, as one that
+    /// fails to compile is, and runs only where every candidate fails.
+    ///
+    /// Measured, a spilling candidate launches its kernels, and on CUDA a launch raises the
+    /// context's stack limit to what its kernel reserves, which the driver reserves for every
+    /// thread the device holds, until a cleanup lowers it: 512 bytes a thread holds 62 MiB of a
+    /// 3090 through the rest of the tunes. An application on a memory budget sets it to the stack
+    /// its kernels keep, [`min_stack_bytes`](Self::min_stack_bytes). Set by
+    /// `CUBECL_MAX_RACED_SPILL_BYTES`.
+    #[serde(default)]
+    pub max_raced_spill_bytes: Option<u64>,
 }
 
 /// Races refuse a spilling candidate's warmup unless told otherwise: enough to measure the
@@ -146,6 +159,7 @@ impl Default for CompilationConfig {
             refuse_register_spills: Default::default(),
             refuse_register_spills_in_races: refuse_register_spills_in_races_by_default(),
             min_stack_bytes: Default::default(),
+            max_raced_spill_bytes: Default::default(),
         }
     }
 }
@@ -365,6 +379,17 @@ mod tests {
     #[test]
     fn races_refuse_register_spills_in_a_default_config() {
         assert!(CompilationConfig::default().refuse_register_spills_in_races);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_raced_spill_is_unbounded_by_default_and_bounded_when_set() {
+        let unset: crate::config::CubeClRuntimeConfig = toml::from_str("").unwrap();
+        let set: crate::config::CubeClRuntimeConfig =
+            toml::from_str("[compilation]\nmax_raced_spill_bytes = 32").unwrap();
+
+        assert_eq!(unset.compilation.max_raced_spill_bytes, None);
+        assert_eq!(set.compilation.max_raced_spill_bytes, Some(32));
     }
 
     #[cfg(feature = "std")]

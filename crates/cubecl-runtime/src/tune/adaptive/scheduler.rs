@@ -7,6 +7,7 @@ use core::time::Duration;
 
 use cubecl_common::profile::{Instant, ProfileDuration};
 
+use crate::compiler::SpillReport;
 use crate::config::autotune::BenchConfig;
 use crate::execution::{StreamMode, StreamModeOverride};
 use crate::server::ServerError;
@@ -93,6 +94,12 @@ pub struct ScheduleOptions {
     ///
     /// [`CompilationConfig::parallelism`]: crate::config::compilation::CompilationConfig::parallelism
     pub compile_parallelism_count: usize,
+    /// The most scratch a thread of a candidate whose warmup was refused for spilling may reserve
+    /// and still be deferred and measured, when set ([`CompilationConfig::max_raced_spill_bytes`]):
+    /// past it the candidate fails.
+    ///
+    /// [`CompilationConfig::max_raced_spill_bytes`]: crate::config::compilation::CompilationConfig::max_raced_spill_bytes
+    pub max_raced_spill_bytes: Option<u64>,
 }
 
 /// Schedules a tune's candidates: round robin benchmarking with early elimination.
@@ -472,7 +479,7 @@ impl<'i> Scheduler<'i> {
     /// candidate that rejected the problem while compiling is out of the round already. One whose
     /// warmup was refused for spilling registers is [deferred](defer_or_fail), unmeasured, and
     /// when the pass reaches it again it is sampled without a warmup: the refused one loaded its
-    /// kernels.
+    /// kernels. One that reserves more scratch than the options allow fails instead.
     async fn first_pass<'a, F: TuneInputs, Out: AutotuneOutput>(
         &mut self,
         autotunables: &[&TuneFn<F, Out>],
@@ -495,7 +502,9 @@ impl<'i> Scheduler<'i> {
         let queued = warmed.and_then(|()| self.sample(operation, inputs, sampler));
         match queued.map(|profile| candidate.track_queued(profile)) {
             Ok(profile) => candidate.track_ticks(profile.resolve().await),
-            Err(err) if err.refused_for_spilling() => defer_or_fail(planner, candidate, err),
+            Err(err) if err.refused_for_spilling() => {
+                defer_or_fail(planner, candidate, err, self.options.max_raced_spill_bytes);
+            }
             Err(err) => candidate.fail(err),
         }
     }
@@ -793,18 +802,26 @@ impl RoundEnd {
 /// Place `candidate`, the slot `planner` planned last, its warmup `refused` for spilling
 /// registers, again behind the candidates its estimate, slowed by the spill, now ranks ahead of
 /// it, its kernels loaded for when it comes back; or fail it on `refused` where the planner
-/// places it no more.
+/// places it no more, or where its threads reserve more scratch than `max_scratch_bytes`.
 fn defer_or_fail(
     planner: &mut FirstPassPlanner,
     candidate: &mut CandidateTracker,
     refused: AutotuneError,
+    max_scratch_bytes: Option<u64>,
 ) {
     let deferred = refused
         .spill_report()
+        .filter(|report| measurable_spill(report, max_scratch_bytes))
         .is_some_and(|report| planner.defer(&report));
     if !deferred {
         candidate.fail(refused);
     }
+}
+
+/// Whether a candidate refused for the spill `report` describes may still be measured: its
+/// threads reserve no more scratch than `max_scratch_bytes`, where that is set.
+fn measurable_spill(report: &SpillReport, max_scratch_bytes: Option<u64>) -> bool {
+    max_scratch_bytes.is_none_or(|max| report.scratch_bytes <= max)
 }
 
 /// What every candidate of `candidates` still in the round knows of itself.
@@ -896,6 +913,7 @@ mod tests {
             short_circuit_limit: None,
             track_steps: false,
             compile_parallelism_count: 1,
+            max_raced_spill_bytes: None,
         }
     }
 
@@ -933,6 +951,22 @@ mod tests {
             first_count,
             later_count,
         }
+    }
+
+    fn spill(scratch_bytes: u64) -> SpillReport {
+        SpillReport {
+            spill_store_bytes: scratch_bytes,
+            scratch_bytes,
+        }
+    }
+
+    /// Without a bound every spilling candidate is measured, deferred; with one, only those whose
+    /// threads reserve no more scratch than it.
+    #[test]
+    fn a_spill_past_the_bound_is_not_measured() {
+        assert!(measurable_spill(&spill(6984), None));
+        assert!(measurable_spill(&spill(32), Some(32)));
+        assert!(!measurable_spill(&spill(512), Some(32)));
     }
 
     #[test]
