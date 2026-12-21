@@ -120,18 +120,22 @@ fn report_in_assembler_log(log: &str) -> Option<SpillReport> {
 
 /// What the driver's own assembler reports of the functions it assembled, from each
 /// `used N registers, used N barriers, N stack, N bytes smem, ..., N bytes lmem` line: no spill
-/// stores, only the local memory a thread of each function reserves, for its spills and its local
-/// arrays together. Both are counted as spills: either makes the function read and write device
-/// memory where it would use registers, and either raises the stack limit, the local memory the
-/// driver then reserves for every thread the device holds. `None` when no line reports it.
+/// stores, only the local memory a thread of each function reserves, its stack frame and the
+/// rest. The driver puts a function's spills in its stack frame (`6984 stack, ..., 0 bytes lmem`
+/// for an attention kernel past its 255 registers), beside its local arrays and its calls'
+/// frames, and the log does not tell them apart, so all of it is counted as spills: any of it
+/// makes the function read and write device memory where it would use registers, and raises the
+/// stack limit, the local memory the driver then reserves for every thread the device holds.
+/// `None` when no line reports it.
 fn report_in_driver_log(log: &str) -> Option<SpillReport> {
     log.lines()
         .filter_map(|line| {
             let lmem = bytes_before(line, "bytes lmem")?;
             let stack = bytes_before(line, "stack,").unwrap_or(0);
+            let local = lmem.saturating_add(stack);
             Some(SpillReport {
-                spill_store_bytes: lmem,
-                scratch_bytes: lmem.saturating_add(stack),
+                spill_store_bytes: local,
+                scratch_bytes: local,
             })
         })
         .reduce(add_up)
@@ -542,24 +546,36 @@ mod tests {
         );
     }
 
-    /// The driver's own assembler's log, which reports local memory and no spill stores.
+    /// The driver's own assembler's log, which reports local memory and no spill stores: a
+    /// function past its registers spills to its stack frame.
     #[test]
     fn local_memory_is_read_from_the_drivers_log() {
         let fits = "info    : 0 bytes gmem\n\
                     info    : Function properties for 'kernel':\n\
                     info    : used 10 registers, used 6 barriers, 0 stack, 0 bytes smem, \
                     384 bytes cmem[0], 0 bytes lmem";
-        let spills = "info    : Function properties for 'kernel':\n\
-                      info    : used 255 registers, used 1 barriers, 16 stack, 0 bytes smem, \
-                      384 bytes cmem[0], 6992 bytes lmem";
+        let spills = "info    : 0 bytes gmem\n\
+                      info    : Function properties for 'kernel':\n\
+                      info    : used 255 registers, used 6 barriers, 6984 stack, 0 bytes smem, \
+                      592 bytes cmem[0], 0 bytes lmem";
+        let both = "info    : Function properties for 'kernel':\n\
+                    info    : used 255 registers, used 1 barriers, 16 stack, 0 bytes smem, \
+                    384 bytes cmem[0], 64 bytes lmem";
 
         let report = report_in_assembler_log(fits).expect("the log reports local memory");
         assert!(!report.spills());
         assert_eq!(
             report_in_assembler_log(spills),
             Some(SpillReport {
-                spill_store_bytes: 6992,
-                scratch_bytes: 7008,
+                spill_store_bytes: 6984,
+                scratch_bytes: 6984,
+            })
+        );
+        assert_eq!(
+            report_in_assembler_log(both),
+            Some(SpillReport {
+                spill_store_bytes: 80,
+                scratch_bytes: 80,
             })
         );
     }
