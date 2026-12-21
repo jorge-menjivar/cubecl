@@ -81,8 +81,16 @@ fn a_cleanup_lowers_the_stack_limit_a_raced_kernel_raised() {
     use_primary_context();
     let initial = stack_limit();
 
+    // A key of its own each run: one the autotune cache keeps from an
+    // earlier run is never raced.
+    let key = format!(
+        "stack-limit-{:?}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+    );
     let set: Arc<TunableSet<String, Inputs, ()>> = Arc::new(
-        TunableSet::new_cloning_inputs(|_: &Inputs| String::from("stack-limit"))
+        TunableSet::new_cloning_inputs(move |_: &Inputs| key.clone())
             .with(Tunable::new(
                 "no-local",
                 |(client, output): Inputs| -> Result<(), String> {
