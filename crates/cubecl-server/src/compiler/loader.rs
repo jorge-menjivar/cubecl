@@ -371,6 +371,7 @@ impl<T: CompilationTarget> KernelLoader<T> {
         let mut missing: Vec<&mut Job<'_, T>> =
             jobs.iter_mut().filter(|job| job.is_missing()).collect();
         let threads = self.parallelism.min(missing.len()).max(1);
+        let together = (missing.len() > 1).then(|| (missing.len(), Instant::now()));
         if missing.len() > 1 {
             log::info!(
                 target: "cubecl::compilation",
@@ -420,6 +421,13 @@ impl<T: CompilationTarget> KernelLoader<T> {
             job.finalize(compiler);
             job.settle();
         });
+        if let Some((compiled, started)) = together {
+            log::info!(
+                target: "cubecl::compilation",
+                "Compiled {compiled} kernels together in {:.2?}",
+                started.elapsed(),
+            );
+        }
 
         // A kernel waiting on a source that failed to finalize fails the same
         // way, rather than finalizing it again, one after another, on this
