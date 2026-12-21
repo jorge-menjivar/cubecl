@@ -756,6 +756,73 @@ fn an_outdated_page_is_released_once_empty() {
     );
 }
 
+/// Host memory that keeps what it is given back until a flush, as a GPU's
+/// storage does.
+#[derive(Default)]
+struct DeferringStorage {
+    host: BytesStorage,
+    /// The ids given back since the last flush (Arrival).
+    pending: alloc::vec::Vec<crate::storage::StorageId>,
+}
+
+impl crate::storage::StorageAllocator for DeferringStorage {
+    type Resource = <BytesStorage as crate::storage::StorageAllocator>::Resource;
+
+    fn get(&mut self, handle: &crate::storage::StorageHandle) -> Self::Resource {
+        self.host.get(handle)
+    }
+
+    fn allocate_bytes(&mut self, size: u64) -> Result<crate::storage::StorageHandle, IoError> {
+        self.host.allocate_bytes(size)
+    }
+
+    fn deallocate(&mut self, id: crate::storage::StorageId) {
+        self.pending.push(id);
+    }
+
+    fn flush(&mut self) {
+        for id in self.pending.drain(..) {
+            self.host.deallocate(id);
+        }
+    }
+
+    fn bytes_allocated(&self) -> u64 {
+        self.host.bytes_allocated()
+    }
+}
+
+/// The outdated page a tick releases reaches the driver on that tick, not at
+/// the next explicit cleanup: left pending in the storage, it is out of the
+/// pools' count and still the device's.
+#[test]
+#[serial_test::serial(records)]
+fn an_outdated_page_released_on_a_tick_reaches_the_driver() {
+    let mut memory = MemoryManagement::from_configuration(
+        DeferringStorage::default(),
+        &PROPERTIES,
+        MemoryConfiguration::Adaptive,
+        Arc::new(ServerLogger::default()),
+        MemoryManagementOptions::new("adaptive"),
+    );
+    let reserve = |memory: &mut MemoryManagement<DeferringStorage>, size| {
+        memory
+            .reserve(size, PageUpdate::Allow, &mut ErrorGraph::default())
+            .expect("the memory should serve the size")
+    };
+    let first = reserve(&mut memory, MIB);
+    let _large = reserve(&mut memory, 10 * MIB);
+    let held = memory.bytes_allocated();
+
+    drop(first);
+    let _tick = reserve(&mut memory, MIB);
+
+    assert!(
+        memory.bytes_allocated() < held,
+        "{} bytes held after the tick, {held} before",
+        memory.bytes_allocated()
+    );
+}
+
 /// A reservation that may not update the pages serves only from the room
 /// they hold, and says so when that room is not enough.
 #[test]

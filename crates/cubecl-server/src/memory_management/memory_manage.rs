@@ -664,15 +664,28 @@ impl<Storage: StorageAllocator> MemoryReserver<Storage> {
         // Dedicated buffers never wait for an explicit cleanup: freed is done.
         let reclaimed = self.dedicated.reclaim(&mut self.storage, failures)
             | self.imported.reclaim(&mut self.storage, failures);
+        let pages = self.dynamic_page_count();
         self.cleanup_dynamic(cleanup, failures);
+        let released = self.dynamic_page_count() < pages;
 
         // The pools only queue their page deallocations in the storage; a
-        // reclaimed dedicated buffer, or an explicit cleanup, means "release
-        // the memory now", so push them to the driver instead of leaving them
-        // pending.
-        if reclaimed || cleanup == Cleanup::Explicit {
+        // reclaimed dedicated buffer, a dynamic page released, or an explicit
+        // cleanup means "release the memory now", so push them to the driver
+        // instead of leaving them pending: a pending page is out of every
+        // pool's count and still the device's, and the pages a workload
+        // outgrows would pile up there until the next explicit cleanup (over
+        // 100 MiB across a model's first prompts on CUDA).
+        if reclaimed || released || cleanup == Cleanup::Explicit {
             self.storage.flush();
         }
+    }
+
+    /// The pages the dynamic pools hold.
+    fn dynamic_page_count(&self) -> u64 {
+        self.report_dynamic()
+            .iter()
+            .map(|report| report.page_count)
+            .sum()
     }
 
     fn get_cursor(&self, binding: &ManagedMemoryBinding) -> Result<u64, IoError> {
