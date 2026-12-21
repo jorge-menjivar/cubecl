@@ -56,6 +56,9 @@ pub fn override_from_env(config: CubeClRuntimeConfig) -> CubeClRuntimeConfig {
     config.compilation.min_stack_bytes =
         env_parsed("CUBECL_MIN_STACK_BYTES", |value| value.parse().ok())
             .or(config.compilation.min_stack_bytes);
+    config.compilation.max_raced_spill_bytes =
+        env_parsed("CUBECL_MAX_RACED_SPILL_BYTES", |value| value.parse().ok())
+            .or(config.compilation.max_raced_spill_bytes);
     config.compilation.refuse_register_spills = env_bool("CUBECL_REFUSE_REGISTER_SPILLS")
         .unwrap_or(config.compilation.refuse_register_spills);
     config.compilation.refuse_register_spills_in_races =
