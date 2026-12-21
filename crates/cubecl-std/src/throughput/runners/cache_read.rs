@@ -38,8 +38,15 @@ pub fn build_kernel(
     let window_vectors = window_bytes / (float * VECTOR);
     let cube_units = UNITS.min(client.properties().hardware.max_units_per_cube);
     let units = (cube_units * CUBES) as usize;
-    let input = client.empty(window_bytes);
-    let output = client.empty(units * VECTOR * float);
+    // Outside every pool, as a memory probe's buffers are (see
+    // [`reserve`](super::memory_probe::reserve)): a window and an output of tens of megabytes,
+    // held in a pool, would set the size of every page an adaptive memory carves after them.
+    let [input, output] = client.memory_dedicated_allocation((), |()| {
+        [
+            client.empty(window_bytes),
+            client.empty(units * VECTOR * float),
+        ]
+    });
     let sample = alloc::boxed::Box::new(move |iterations: usize| {
         let start = cubecl_common::profile::Instant::now();
         let profiled = client.profile(
